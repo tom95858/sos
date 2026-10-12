@@ -195,7 +195,7 @@ def export_schema(path, dir_path):
     fp = open(tmp_path, "w")
     c_fp = fdopen(fp.fileno(), "w")
     c_rc = sos_schema_export(path.encode(), c_fp)
-    fclose(c_fp);
+    fclose(c_fp)
     fp_exp = open(tmp_path, "r")
     schemas = json.load(fp_exp)
     os.unlink(tmp_path)
@@ -232,12 +232,13 @@ def cont_stats(path = None):
     cdef FILE *c_fp = fdopen(sys.stdout.fileno(), "w")
     cdef sos_t c_cont
     if path is not None:
-        c_cont = sos_container_open(path.encode('utf-8'), <sos_perm_t>SOS_PERM_RW, 0660)
+        c_cont = sos_container_open(path.encode('utf-8'),
+                                    <sos_perm_t>SOS_PERM_RW, 0o660)
         if c_cont == NULL:
             raise ValueError("The container {0} could not be opened.".format(path))
         s = sos_container_stats(c_cont, 0)
     else:
-        s = sos_container_stats(NULL, 0);
+        s = sos_container_stats(NULL, 0)
 
 cdef class SosObject:
     cdef int error
@@ -348,9 +349,9 @@ cdef class Session:
         """
         if self.c_session != NULL:
             dsos_session_close(self.c_session)
-            self.c_session = NULL;
+            self.c_session = NULL
 
-    def open(self, path, o_perm=SOS_PERM_RW, o_mode=0660):
+    def open(self, path, o_perm=SOS_PERM_RW, o_mode=0o660):
         """Open a container in a D/SOS cluster
 
         Open and optionally create a container in a D/SOS cluster.
@@ -399,6 +400,16 @@ cdef class Session:
         cont.assign_session(self.c_session)
         return cont
 
+cdef class DsosObject(Object):
+    cdef DsosSchema dschema
+
+    def __init__(self, DsosSchema dschema):
+        Object.__init__(self)
+        self.dschema = dschema
+
+    def dsos_schema(self):
+        return self.dschema
+
 cdef class DsosSchema(Schema):
     cdef DsosContainer dcont
     cdef dsos_schema_t c_dschema
@@ -419,15 +430,15 @@ cdef class DsosSchema(Schema):
             dattr = DsosAttr(self, attr_id = i)
             yield dattr
 
-    def obj_create(self, obj_):
-        """Create an object instance of this schema type."""
+    def malloc(self):
+        """Create an instance of a memory object of this schema type."""
         cdef int rc
-        cdef Object obj = obj_
-        rc = dsos_obj_create(self.dcont.c_cont, NULL,
-                             <dsos_schema_t>self.c_dschema,
-                             <sos_obj_t>obj.c_obj)
-        if rc:
-            raise ValueError(f"Error {rc} creating object of type {str(self)}")
+        cdef sos_obj_t c_obj = sos_obj_malloc(self.c_schema)
+        obj = DsosObject(self)
+        if not obj:
+            raise ValueError(f"Error allocating object of type {str(self)}")
+        obj.assign(c_obj)
+        return obj
 
     def attr_by_name(self, name):
         """Return the attribute with specified name
@@ -540,8 +551,8 @@ cdef class DsosContainer:
         """
         cdef dsos_schema_t c_dschema
         cdef dsos_res_t c_res
-        cdef char *msg;
-        cdef int err;
+        cdef char *msg
+        cdef int err
         dschema = DsosSchema(self)
         c_dschema = dsos_schema_create(self.c_cont, schema.c_schema, &c_res)
         if c_dschema != NULL:
@@ -739,6 +750,38 @@ cdef class DsosContainer:
         if rc != 0:
             raise ValueError(f"Error {rc} attempting to complete transaction")
         return row_count
+
+    def insert_obj_list(self, obj_list):
+        """Insert a list of Objects into the database
+
+        Inserts the objects present in the obj_list into the database. The
+        objects in the list must have been created with DsosSchema.malloc()
+
+        """
+        cdef dsos_res_t res
+        cdef Object obj
+        cdef int obj_count
+        cdef int rc
+        cdef DsosSchema dschema
+        rc = dsos_transaction_begin(self.c_cont, NULL)
+        if rc != 0:
+            raise ValueError(f"Error {rc} attempting to start a transaction")
+        try:
+            obj_count = 0
+            for obj in obj_list:
+                dschema = obj.dsos_schema()
+                rc = dsos_obj_create(self.c_cont, NULL,
+                                 <dsos_schema_t>dschema.c_dschema,
+                                 <sos_obj_t>obj.c_obj)
+                if rc == 0:
+                    obj_count += 1
+        except Exception as e:
+            rc = dsos_transaction_end(self.c_cont)
+            raise e
+        rc = dsos_transaction_end(self.c_cont)
+        if rc != 0:
+            raise ValueError(f"Error {rc} attempting to complete transaction")
+        return obj_count
 
     def query(self, row_limit = 4096):
         """Returns an SqlQuery object for this container
@@ -1001,9 +1044,9 @@ cdef class DsosPartition:
         """Returns the partition group-id"""
         return dsos_part_gid(self.c_part)
 
-    cpdef perm(self):
+    cpdef mode(self):
         """Returns the partition's permission bits"""
-        return dsos_part_perm(self.c_part)
+        return dsos_part_mode(self.c_part)
 
     cpdef chown(self, uid, gid):
         """Set the user and group owner ship for the partition
@@ -1161,7 +1204,7 @@ cdef class Container(SosObject):
     cdef sos_perm_t o_perm
     cdef int o_mode
 
-    def __init__(self, path=None, o_perm=SOS_PERM_RW, o_mode=0660):
+    def __init__(self, path=None, o_perm=SOS_PERM_RW, o_mode=0o660):
         SosObject.__init__(self)
         self.o_perm = o_perm
         self.o_mode = o_mode
@@ -1179,7 +1222,7 @@ cdef class Container(SosObject):
             return sos_container_version(self.c_cont)
         return None
 
-    def open(self, path, o_perm=SOS_PERM_RW, o_mode=0660, create=False, backend=SOS_BE_MMOS):
+    def open(self, path, o_perm=SOS_PERM_RW, o_mode=0o660, create=False, backend=SOS_BE_MMOS):
         """Open the container
 
         If the container cannot be opened (or created) an Exception
@@ -1212,7 +1255,7 @@ cdef class Container(SosObject):
         if self.c_cont == NULL:
             raise self.abort(errno)
 
-    def create(self, path, o_mode=0660, backend=SOS_BE_MMOS):
+    def create(self, path, o_mode=0o660, backend=SOS_BE_MMOS):
         """Create the container
 
         This is a convenience method that calls open with
@@ -1238,7 +1281,7 @@ cdef class Container(SosObject):
             raise self.abort(errno)
         sos_container_close(c_cont, SOS_COMMIT_SYNC)
 
-    def clone(self, clone_path, part_list=None, o_mode=0660):
+    def clone(self, clone_path, part_list=None, o_mode=0o660):
         """Clone the schema and selected partitions into a new container
 
         If an error occurs, an exception is thrown.
@@ -1253,12 +1296,12 @@ cdef class Container(SosObject):
             container. An empty list indicates that the new container
             is to be left empty. The value None (default) indicates
             that all partitions are to be cloned.
-        o_mode - The file creation mode, default is 0660
+        o_mode - The file creation mode, default is 0o660
         """
         if self.c_cont == NULL:
             self.abort(ENOENT)
         clone = Container()
-        clone.open(clone_path, o_perm=SOS_PERM_CREAT|SOS_PERM_RW,o_mode=0660)
+        clone.open(clone_path, o_perm=SOS_PERM_CREAT|SOS_PERM_RW,o_mode=0o660)
         for schema in self.schema_iter():
             dup = schema.dup()
             dup.add(clone)
@@ -1606,9 +1649,9 @@ cdef class Partition(SosObject):
         """Return the container's group-id"""
         return sos_part_gid(self.c_part)
 
-    def perm(self):
-        """Return the container's access rights"""
-        return sos_part_perm(self.c_part)
+    def mode(self):
+        """Return the partition's access mask"""
+        return sos_part_mode(self.c_part)
 
     def state(self):
         """Returns the partition state"""
@@ -1640,7 +1683,7 @@ cdef class Partition(SosObject):
         if self.c_part == NULL:
             self.abort(errno)
 
-    def open(self, path, o_perm=SOS_PERM_RW, o_mode=0660, desc=None, backend=SOS_BE_MMOS):
+    def open(self, path, o_perm=SOS_PERM_RW, o_mode=0o660, desc=None, backend=SOS_BE_MMOS):
         """Open the partition at path
 
         Positional Arguments:
@@ -1855,6 +1898,27 @@ cdef class Schema(SosObject):
         self.c_next_attr = sos_schema_attr_next(self.c_next_attr)
         return a
 
+    def json_loads(self, json_s):
+        """
+        Create a schema from a JSON string
+
+        Create a local SOS schema from the JSON formated contents of the
+        string. The schema is not associated with any container.
+
+        Positional Parameters:
+        json_s A JSON formatted string defining the schema
+
+        """
+        pass
+
+    def json_loadf(self, path):
+        """Load a schema from a file container JSON data"""
+        pass
+
+    def json_dumpf(self, path):
+        """Output a schema in JSON format to a file"""
+        pass
+
     def from_template(self, *args):
         """Create a schema from a template specification
 
@@ -2005,7 +2069,8 @@ cdef class Schema(SosObject):
                     for attr_name in attr['join_attrs']:
                         join_attrs.append(attr_name.encode())
                 except:
-                    raise ValueError("The 'join_attrs' attribute is required for the 'join' attribute type.")
+                    raise ValueError("The 'join_attrs' attribute is required "
+                                     "the 'join' attribute type.")
 
                 join_count = len(join_attrs)
                 join_args = <char **>malloc(join_count * 8)

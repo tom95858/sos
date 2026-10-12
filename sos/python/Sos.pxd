@@ -472,9 +472,11 @@ cdef extern from "sos/sos.h":
     size_t sos_schema_count(sos_t sos)
     int sos_schema_add(sos_t sos, sos_schema_t schema)
     sos_schema_t sos_schema_from_template(sos_schema_template_t pt)
+    int sos_schema_json_loads(char *json)
+    void sos_schema_json_dumps(sos_schema_t schema, FILE *fp)
+    void sos_schema_print(sos_schema_t schema, FILE *fp)
     sos_schema_t sos_schema_by_name(sos_t sos, const char *name)
     sos_schema_t sos_schema_by_uuid(sos_t sos, uuid_t uuid)
-    void sos_schema_print(sos_schema_t schema, FILE *fp)
     int sos_schema_delete(sos_t sos, const char *name)
     sos_schema_t sos_schema_first(sos_t sos)
     sos_schema_t sos_schema_next(sos_schema_t schema)
@@ -552,7 +554,7 @@ cdef extern from "sos/sos.h":
     sos_part_t sos_part_by_path(sos_t sos, const char *path)
     uid_t sos_part_uid(sos_part_t part)
     gid_t sos_part_gid(sos_part_t part)
-    int sos_part_perm(sos_part_t part)
+    int sos_part_mode(sos_part_t part)
 
     sos_part_iter_t sos_part_iter_new(sos_t sos)
     void sos_part_iter_free(sos_part_iter_t iter)
@@ -639,7 +641,7 @@ cdef extern from "sos/sos.h":
     char *sos_obj_attr_by_name_to_str(sos_obj_t sos_obj, const char *attr_name,
                                       char *str, size_t len)
     char *sos_obj_attr_by_name_to_str(sos_obj_t sos_obj, const char *attr_name,
-				char *str, size_t len)
+                                char *str, size_t len)
     char *sos_obj_attr_by_id_to_str(sos_obj_t sos_obj, int,
                                     char *str, size_t len);
 
@@ -850,8 +852,8 @@ cdef extern from "dsos.h" nogil:
     void dsos_schema_print(dsos_schema_t schema, FILE *fp)
 
     dsos_part_t dsos_part_create(dsos_container_t cont,
-    	const char *name, const char *desc, int mode,
-	    uid_t uid, gid_t gid, int perm)
+        const char *name, const char *desc, int mode,
+            uid_t uid, gid_t gid, int perm)
     dsos_name_array_t dsos_part_query(dsos_container_t cont)
     void dsos_name_array_free(dsos_name_array_t names)
     dsos_part_t dsos_part_by_name(dsos_container_t cont, const char *name)
@@ -863,7 +865,7 @@ cdef extern from "dsos.h" nogil:
     void dsos_part_uuid(dsos_part_t part, uuid_t uuid)
     uid_t dsos_part_uid(dsos_part_t part)
     gid_t dsos_part_gid(dsos_part_t part)
-    int dsos_part_perm(dsos_part_t part)
+    int dsos_part_mode(dsos_part_t part)
     int dsos_part_state_set(dsos_part_t part, int state)
     int dsos_part_chown(dsos_part_t part, uid_t uid, gid_t gid)
     int dsos_part_chmod(dsos_part_t part, int mode)
@@ -901,4 +903,3 @@ cdef extern from "dsos.h" nogil:
                                  sos_attr_t attr, sos_key_t key)
     sos_obj_t dsos_index_find_ge(dsos_container_t cont, dsos_schema_t dschema,
                                  sos_attr_t attr, sos_key_t key)
-
