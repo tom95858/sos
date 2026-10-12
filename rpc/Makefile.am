@@ -21,6 +21,7 @@ sosapi.h : sosapi.x xdr-files
 	mv $(srcdir)/xx.c $(srcdir)/sosapi_svc.c
 
 AM_CFLAGS = -Wno-unused-variable \
+	-std=gnu11 \
 	-I$(top_srcdir)/libtirpc/tirpc \
 	-I$(srcdir)/../include \
 	-I$(top_srcdir)/ods/include \
@@ -56,4 +57,3 @@ bin_PROGRAMS += dsosql
 AM_YFLAGS = -d
 
 dist_man8_MANS= dsosd.man dsosd_directory.man dsosql.man
-
