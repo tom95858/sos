@@ -214,7 +214,7 @@ int dsos_part_spec_from_part(dsos_part_spec *spec, sos_part_t part) {
 	spec->state = sos_part_state(part);
 	spec->user_id = sos_part_uid(part);
 	spec->group_id = sos_part_gid(part);
-	spec->perm = sos_part_perm(part);
+	spec->mode = sos_part_mode(part);
 	return 0;
 enomem:
 	free(spec->path);
@@ -238,7 +238,8 @@ dsos_part_spec *dsos_part_spec_dup(dsos_part_spec *src)
 	uuid_copy(dst->uuid, src->uuid);
 	dst->user_id = src->user_id;
 	dst->group_id = src->group_id;
-	dst->perm = src->perm;
+	dst->mode = src->mode;
+	dst->state = src->state;
 	return dst;
 enomem:
 	free(dst->path);
@@ -262,7 +263,8 @@ int dsos_part_spec_copy(dsos_part_spec *dst, dsos_part_spec *src)
 	uuid_copy(dst->uuid, src->uuid);
 	dst->user_id = src->user_id;
 	dst->group_id = src->group_id;
-	dst->perm = src->perm;
+	dst->mode = src->mode;
+	dst->state = src->state;
 	return 0;
 enomem:
 	free(dst->path);

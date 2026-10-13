@@ -66,21 +66,24 @@ extern sos_attr_t dsos_schema_attr_by_name(dsos_schema_t schema, const char *nam
 extern void dsos_schema_print(dsos_schema_t schema, FILE *fp);
 extern dsos_part_t dsos_part_create(dsos_container_t cont,
 			const char *name, const char *path, const char *desc,
-			uid_t uid, gid_t gid, int perm);
+			uid_t uid, gid_t gid, int mode);
 void dsos_part_free(dsos_part_t part);
 extern dsos_part_t dsos_part_by_name(dsos_container_t cont, const char *name);
 extern dsos_part_t dsos_part_by_uuid(dsos_container_t cont, const uuid_t uuid);
 extern const char *dsos_part_name(dsos_part_t part);
 extern const char *dsos_part_desc(dsos_part_t part);
+extern int dsos_part_desc_set(dsos_part_t part, const char *desc);
 extern const char *dsos_part_path(dsos_part_t part);
 extern sos_part_state_t dsos_part_state(dsos_part_t part);
+extern int dsos_part_state_set(dsos_part_t part, sos_part_state_t state);
+extern const char *dsos_part_state_str(dsos_part_t part);
 extern void dsos_part_uuid(dsos_part_t part, uuid_t uuid);
 extern uid_t dsos_part_uid(dsos_part_t part);
 extern gid_t dsos_part_gid(dsos_part_t part);
-extern int dsos_part_perm(dsos_part_t part);
+extern int dsos_part_mode(dsos_part_t part);
 extern dsos_name_array_t dsos_part_query(dsos_container_t cont);
 extern int dsos_part_chown(dsos_part_t part, uid_t uid, gid_t gid);
-extern int dsos_part_chmod(dsos_part_t part, int perm);
+extern int dsos_part_chmod(dsos_part_t part, int mask);
 
 extern int dsos_transaction_begin(dsos_container_t cont, struct timespec *timeout);
 extern int dsos_transaction_end(dsos_container_t cont);

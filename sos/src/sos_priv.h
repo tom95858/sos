@@ -140,10 +140,12 @@ typedef struct sos_part_udata_s {
 	char desc[SOS_PART_DESC_LEN];
 	uuid_t uuid;		/* UUID for this partition */
 	ods_atomic_t ref_count;	/* Containers that are attached to this partition */
-	uint32_t is_reserved;	/* not used, here for backward compatibility */
+	uint32_t reserved_0;	/* not used, here for backward compatibility */
 	uint32_t is_busy;	/* !0 if another container is changing this partition */
-	uint64_t user_id;	/* user id (uid_t) */
-	uint64_t group_id;	/* group id (gid_t) */
+	int32_t user_id;	/* user id (uid_t) */
+	int32_t reserved_1;
+	int32_t group_id;	/* group id (gid_t) */
+	int32_t reserved_2;
 	uint32_t mode;		/* Permission bits ala, -rw-rw-rw- */
 } *sos_part_udata_t;
 #define SOS_PART_UDATA(_o_) ODS_PTR(sos_part_udata_t, _o_)

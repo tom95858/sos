@@ -34,24 +34,29 @@ struct dir_entry_s {
 
 static int64_t name_comparator(void *a, const void *b, void *arg);
 static struct ods_rbt dir_tree = ODS_RBT_INITIALIZER(name_comparator);
-
+static sos_perm_t backend = SOS_BE_LSOS;
+static char *root_path = NULL;
 /*
  * Map a container name to a local path
  *
  * If a name mapping exists, return the mapped name, otherwise
- * return the name argument.
+ * return <root-path>/<name>
  */
 static char *get_container_path(char *name)
 {
+	static char cpath[PATH_MAX];
 	struct ods_rbn *rbn = ods_rbt_find(&dir_tree, name);
-	if (!rbn)
-		return name;
+	if (!rbn) {
+		snprintf(cpath, sizeof(cpath), "%s/%s", root_path, name);
+		return cpath;
+	}
 
 	struct dir_entry_s *entry = container_of(rbn, struct dir_entry_s, rbn);
-	return entry->path;
+	snprintf(cpath, sizeof(cpath), "%s/%s", root_path, entry->path);
+	return cpath;
 }
 
-static void read_directory(void)
+static int read_directory(void)
 {
 	const char *path = getenv("DSOSD_DIRECTORY");
 	const char *server_id = getenv("DSOSD_SERVER_ID");
@@ -63,42 +68,74 @@ static void read_directory(void)
 	int rc;
 	FILE *dir_file;
 	if (dir_read)
-		return;
-	dir_read = 1;
-	if (!path)
-		return;
+		return 0;
+	if (!path) {
+		dir_read = 1;
+		return 0;
+	}
 	dir_file = fopen(path, "r");
-	if (!dir_file)
-		return;
+	if (!dir_file) {
+		printf("Error %d: Could not open the specified directory file '%s'.\n" ,
+		       errno, path);
+		return errno;
+	}
 	dir = json_loadf(dir_file, 0, &error);
 	if (!dir) {
-		printf("Error parsing container directory:\n");
-		printf("    %s\n", error.text);
-		printf("    %s\n", error.source);
-		printf("    %*s\n", error.column, "^");
-		return;
+		char errbuf[81];
+		printf("Error parsing container JSON directory file '%s':\n", path);
+		printf("  Message : %s\n", error.text);
+		printf("  Line    : %d\n", error.line);
+		printf("  Column  : %d\n", error.column);
+		long pos = error.position - error.column;
+		fseek(dir_file, pos, 0);
+		char *e = fgets(errbuf, sizeof(errbuf)-1, dir_file);
+		printf("    Text   : %s\n", e);
+		printf("    %*s\n", error.column + 10, "^");
+		return EINVAL;
 	}
 	/* Look up the container name mappings for this hostname */
 	if (!server_id) {
 		rc = gethostname(hostname, PATH_MAX);
-		if (rc)
-			return;
+		if (rc) {
+			printf("Error %d getting hostname for this service.\n", errno);
+			return errno;
+		}
 		server_id = hostname;
 	}
 	if (!json_is_object(dir)) {
-		printf("Expected a dictionary, the directory is invalid.\n");
-		return;
+		printf("Expected a dictionary, the dictionary is not valid JSON.\n");
+		return EINVAL;
 	}
 	server = json_object_get(dir, server_id);
-	if (!server)
-		return;
+	if (!server) {
+		printf("The entry for hostname '%s' is missing.\n", server_id);
+		return EINVAL;
+	}
 	if (!json_is_object(server)) {
 		printf("Expected a directory with name %s but the entry value is a %d\n",
 		       server_id, json_typeof(server));
-		return;
+		return EINVAL;
 	}
 	const char *name;
-	json_object_foreach(server, name, entry) {
+	const char *backend_s;
+	json_t *root_path_o = json_object_get(server, "ROOT_PATH");
+	json_t *names_o = json_object_get(server, "NAMES");
+	json_t *backend_o = json_object_get(server, "BACKEND");
+	if (!root_path_o)
+		root_path = strdup("/");
+	else
+		root_path = strdup(json_string_value(root_path_o));
+
+	backend_s = json_string_value(backend_o);
+	if (0 == strcasecmp(backend_s, "lsos")) {
+		backend= SOS_BE_LSOS;
+	} else if (0 == strcasecmp(backend_s, "mmos")) {
+		backend = SOS_BE_MMOS;
+	} else {
+		printf("Invalid backend '%s' specified, using '%s'.\n",
+		       backend_s, "lsos");
+	}
+	json_object_foreach(names_o, name, entry) {
 		if (!json_is_string(entry)) {
 			printf("Expected \"<container-name>\" : \"<container-path>\", "
 			       "but the entry is not a string\n");
@@ -118,6 +155,8 @@ static void read_directory(void)
 		ods_rbn_init(&dir_entry->rbn, dir_entry->name);
 		ods_rbt_ins(&dir_tree, &dir_entry->rbn);
 	}
+	dir_read = 1;
+	return 0;
 }
 
 struct dsos_session {
@@ -317,12 +356,20 @@ open_1_svc(char *path, int perm, int mode, dsos_open_res *res,  struct svc_req *
 	char err_msg[256];
 	sos_t sos;
 	char *lpath;
+	int rc;
 	struct svc_rderrhandler rderr;
 
 	if (!authenticate_request(req, __func__))
 		return FALSE;
 
-	read_directory();
+	rc = read_directory();
+	if (rc) {
+		res->error = rc;
+		snprintf(err_msg, sizeof(err_msg),
+			 "The server directory could not be parsed.\n");
+		res->dsos_open_res_u.error_msg = strdup(err_msg);
+		return TRUE;
+	}
 
 	/* Map the specified path to the local path */
 	lpath = get_container_path(path);
@@ -341,6 +388,17 @@ open_1_svc(char *path, int perm, int mode, dsos_open_res *res,  struct svc_req *
 		svcerr_weakauth(req->rq_xprt);
 		return FALSE;
 	}
+	switch (backend) {
+	case SOS_BE_LSOS:
+		perm |= SOS_BE_LSOS;
+		break;
+	case SOS_BE_MMOS:
+		perm |= SOS_BE_MMOS;
+		break;
+	default:
+		assert(0 == "Invalid backend");
+		break;
+	}
 	if (euid != 0 || egid != 0) {
 		/* Create/open the container as a particular user.group */
 		perm |= SOS_PERM_USER;
@@ -350,7 +408,11 @@ open_1_svc(char *path, int perm, int mode, dsos_open_res *res,  struct svc_req *
 			sos = sos_container_open(path, perm, euid, egid);
 		}
 	} else {
-		sos = sos_container_open(path, perm, mode);
+		if (perm & SOS_PERM_CREAT) {
+			sos = sos_container_open(path, perm, mode, euid, egid);
+		} else {
+			sos = sos_container_open(path, perm, euid, egid);
+		}
 	}
 	if (!sos) {
 		res->error = errno;
@@ -421,15 +483,21 @@ out:
 bool_t destroy_1_svc(char *path, int *res, struct svc_req *req)
 {
 	struct authsys_parms *sys_cred;
+	char pathbuf[PATH_MAX];
 	uid_t euid;
 	gid_t egid;
 	char err_msg[256];
 	char *lpath;
+	int rc;
 
 	if (!authenticate_request(req, __func__))
 		return FALSE;
 
-	read_directory();
+	rc = read_directory();
+	if (rc) {
+		*res = rc;
+		return TRUE;
+	}
 
 	/* Map the specified path to the local path */
 	lpath = get_container_path(path);
@@ -474,7 +542,8 @@ out:
 	return TRUE;
 }
 
-bool_t transaction_begin_1_svc(dsos_container_id cont, dsos_timespec tv, dsos_transaction_res *res, struct svc_req *rqstp)
+bool_t transaction_begin_1_svc(dsos_container_id cont, dsos_timespec tv,
+			       dsos_transaction_res *res, struct svc_req *rqstp)
 {
 	if (!authenticate_request(rqstp, __func__))
 		return FALSE;
@@ -516,7 +585,7 @@ bool_t transaction_end_1_svc(dsos_container_id cont, dsos_transaction_res *res, 
 		goto out;
 	}
 	client->x_start_time = ZERO_TIME;
-	sos_container_commit(client->sos, SOS_COMMIT_SYNC);
+	// sos_container_commit(client->sos, SOS_COMMIT_SYNC);
 	clock_gettime(CLOCK_REALTIME, &client->x_end_time);
 out:
 	pthread_mutex_unlock(&client_tree_lock);
@@ -884,6 +953,34 @@ cache_part(struct dsos_session *client, sos_part_t part)
 	return dpart;
 }
 
+static void
+uncache_part(struct dsos_session *client, struct dsos_part *dpart)
+{
+	pthread_mutex_lock(&client->part_tree_lock);
+	struct ods_rbn *rbn = ods_rbt_find(&client->part_name_tree, dpart->spec.name);
+	pthread_mutex_unlock(&client->part_tree_lock);
+	if (!rbn)
+		return;
+
+	sos_part_put(dpart->part);
+
+	pthread_mutex_lock(&client->part_tree_lock);
+	/* Id tree */
+	ods_rbt_del(&client->part_id_tree, &dpart->id_rbn);
+
+	/* Name tree */
+	ods_rbt_del(&client->part_name_tree, &dpart->name_rbn);
+
+	/* UUID tree */
+	ods_rbt_del(&client->part_uuid_tree, &dpart->uuid_rbn);
+	pthread_mutex_unlock(&client->part_tree_lock);
+
+	free(dpart->spec.path);
+	free(dpart->spec.name);
+	free(dpart->spec.desc);
+	free(dpart);
+}
+
 static const char *perm_mask_to_str(uint32_t mask)
 {
 	static char s_[16];
@@ -921,10 +1018,12 @@ bool_t part_create_1_svc(dsos_container_id cont_id, dsos_part_spec spec,
 			 dsos_part_res *res, struct svc_req *rqst)
 {
 	char err_msg[256];
+	char part_path[PATH_MAX];
 	struct dsos_session *client;
 	struct dsos_part *dpart;
 	sos_part_t part;
 	int rc;
+	int line_no = -1;
 
 	if (!authenticate_request(rqst, __func__))
 		return FALSE;
@@ -935,17 +1034,22 @@ bool_t part_create_1_svc(dsos_container_id cont_id, dsos_part_spec spec,
 		res->error = DSOS_ERR_CLIENT;
 		sprintf(err_msg, "The container %ld does not exist.", cont_id);
 		res->dsos_part_res_u.error_msg = strdup(err_msg);
+		line_no = __LINE__;
 		goto out_0;
 	}
 	/* Create the partition */
-	part = sos_part_open(spec.path,
-			SOS_PERM_RW | SOS_PERM_CREAT,
-			spec.perm, spec.desc);
+	snprintf(part_path, sizeof(part_path), "%s/%s",
+		sos_container_path(client->sos), spec.path);
+	printf("%s:%d: Creating partition %s at %s.\n", __func__, __LINE__, spec.name, part_path);
+	part = sos_part_open(part_path,
+			     sos_container_perm(client->sos) | SOS_PERM_RW | SOS_PERM_CREAT,
+			     spec.mode, spec.desc);
 	if (!part) {
 		res->error = errno ? errno : EACCES;
 		snprintf(err_msg, sizeof(err_msg),
-			"Error %d creating the partition %s", errno, spec.path);
+			 "Error %d creating the partition %s", errno, part_path);
 		res->dsos_part_res_u.error_msg = strdup(err_msg);
+		line_no = __LINE__;
 		goto out_1;
 	}
 	/* Apply the uid/gid from the request */
@@ -956,25 +1060,27 @@ bool_t part_create_1_svc(dsos_container_id cont_id, dsos_part_spec spec,
 			"Error %d changing the owner/group to %ld:%ld on partition %s",
 			rc, spec.user_id, spec.group_id, spec.name);
 		res->dsos_part_res_u.error_msg = strdup(err_msg);
+		line_no = __LINE__;
 		goto out_2;
 	}
 	/* Apply the permissions from the request */
-	rc = sos_part_chmod(part, spec.perm);
+	rc = sos_part_chmod(part, spec.mode);
 	if (rc) {
 		res->error = rc;
 		snprintf(err_msg, sizeof(err_msg),
 			"Error %d changing the permissions to %s on partition '%s'",
-			rc, perm_mask_to_str(spec.perm), spec.name);
+			rc, perm_mask_to_str(spec.mode), spec.name);
 		res->dsos_part_res_u.error_msg = strdup(err_msg);
+		line_no = __LINE__;
 		goto out_2;
 	}
 	/* Attach the partition to the container */
-	rc = sos_part_attach(client->sos, spec.name, spec.path);
+	rc = sos_part_attach(client->sos, spec.name, part_path);
 	if (rc) {
 		res->error = rc;
 		snprintf(err_msg, sizeof(err_msg),
 			"Error %d attaching the partition %s to the container as %s",
-			rc, spec.path, spec.name);
+			rc, part_path, spec.name);
 		res->dsos_part_res_u.error_msg = strdup(err_msg);
 		goto out_2;
 	}
@@ -987,6 +1093,7 @@ bool_t part_create_1_svc(dsos_container_id cont_id, dsos_part_spec spec,
 			"Error %d looking up the partition '%s' in the container",
 			rc, spec.name);
 		res->dsos_part_res_u.error_msg = strdup(err_msg);
+		line_no = __LINE__;
 		goto out_2;
 	}
 	/* Make the partition active */
@@ -997,6 +1104,7 @@ bool_t part_create_1_svc(dsos_container_id cont_id, dsos_part_spec spec,
 			"Error %d setting the partition state to ACTIVE on the partition %s",
 			rc, spec.name);
 		res->dsos_part_res_u.error_msg = strdup(err_msg);
+		line_no = __LINE__;
 		goto out_2;
 	}
 	/* Create and cache the DSOS partition */
@@ -1006,6 +1114,7 @@ bool_t part_create_1_svc(dsos_container_id cont_id, dsos_part_spec spec,
 		snprintf(err_msg, sizeof(err_msg),
 			"Error %d caching the partition", res->error);
 		res->dsos_part_res_u.error_msg = strdup(err_msg);
+		line_no = __LINE__;
 		goto  out_2;
 	}
 	rc = dsos_part_spec_from_part(&res->dsos_part_res_u.spec, part);
@@ -1014,6 +1123,7 @@ bool_t part_create_1_svc(dsos_container_id cont_id, dsos_part_spec spec,
 		snprintf(err_msg, sizeof(err_msg),
 			"Error %d encoding the partition", res->error);
 		res->dsos_part_res_u.error_msg = strdup(err_msg);
+		line_no = __LINE__;
 		goto  out_2;
 	}
 	res->dsos_part_res_u.spec.id = dpart->handle;
@@ -1023,6 +1133,8 @@ out_2:
 out_1:
 	put_client(client);
 out_0:
+	if (res->error)
+		printf("%s:%d: %s\n", __func__, line_no, err_msg);
 	return TRUE;
 }
 
@@ -1162,7 +1274,8 @@ out_0:
 	return TRUE;
 }
 
-bool_t part_state_set_1_svc(dsos_container_id cont_id, dsos_part_id part_id, long part_state,
+bool_t part_state_set_1_svc(dsos_container_id cont_id, dsos_part_id part_id,
+			    long part_state,
 			    int *res, struct svc_req *rqst)
 {
 	if (!authenticate_request(rqst, __func__))
@@ -1184,6 +1297,41 @@ bool_t part_state_set_1_svc(dsos_container_id cont_id, dsos_part_id part_id, lon
 	}
 	dpart = container_of(rbn, struct dsos_part, id_rbn);
 	*res = sos_part_state_set(dpart->part, part_state);
+	if (0 == *res) {
+		/* If the change succeeded, un-cache the part spec */
+		uncache_part(client, dpart);
+	}
+out_1:
+	put_client(client);
+out_0:
+	return TRUE;
+}
+
+bool_t part_desc_set_1_svc(dsos_container_id cont_id, dsos_part_id part_id, char *desc,
+			    int *res, struct svc_req *rqst)
+{
+	if (!authenticate_request(rqst, __func__))
+		return FALSE;
+	struct dsos_session *client;
+	struct ods_rbn *rbn;
+	struct dsos_part *dpart;
+
+	memset(res, 0, sizeof(*res));
+	client = get_client(cont_id);
+	if (!client) {
+		*res = EINVAL;
+		goto out_0;
+	}
+	rbn = ods_rbt_find(&client->part_id_tree, &part_id);
+	if (!rbn) {
+		*res = ENOENT;
+		goto out_1;
+	}
+	dpart = container_of(rbn, struct dsos_part, id_rbn);
+	sos_part_desc_set(dpart->part, desc);
+	free(dpart->spec.desc);
+	dpart->spec.desc = strdup(desc);
+	*res = 0;
 out_1:
 	put_client(client);
 out_0:
@@ -1211,6 +1359,10 @@ bool_t part_chown_1_svc(dsos_container_id cont_id, dsos_part_id part_id,
 	}
 	dpart = container_of(rbn, struct dsos_part, id_rbn);
 	*res = sos_part_chown(dpart->part, uid, gid);
+	if (0 == *res) {
+		/* If the change succeeded, un-cache the part spec */
+		uncache_part(client, dpart);
+	}
 out_1:
 	put_client(client);
 out_0:
@@ -1240,6 +1392,10 @@ bool_t part_chmod_1_svc(dsos_container_id cont_id, dsos_part_id part_id,
 	}
 	dpart = container_of(rbn, struct dsos_part, id_rbn);
 	*res = sos_part_chmod(dpart->part, mode);
+	if (0 == *res) {
+		/* If the change succeeded, un-cache the part spec */
+		uncache_part(client, dpart);
+	}
 out_1:
 	put_client(client);
 out_0:
@@ -1281,7 +1437,8 @@ out_0:
 	return TRUE;
 }
 
-bool_t obj_create_1_svc(dsos_obj_array obj_array, dsos_obj_create_res *res, struct svc_req *req)
+bool_t obj_create_1_svc(dsos_obj_array obj_array,
+			dsos_obj_create_res *res, struct svc_req *req)
 {
 	if (!authenticate_request(req, __func__))
 		return FALSE;

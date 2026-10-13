@@ -71,7 +71,7 @@ def fmt_size(size):
     size /= 1024.0
     return f"{size:8.1f}P"
 
-class Permission:
+class Mode:
     translate = {
         0o1   : [ '-', 'x' ],
         0o2   : [ '-', 'w' ],
@@ -100,7 +100,7 @@ def print_table(p, hdr=True, ftr=False, verbose=False):
         if int(p.state()) != Sos.PART_STATE_DETACHED:
             print("{0:18} {1:10} ".format("Name", "State"), end='')
         print("{0:24} {1:24} {2:12} {3:10} {4:36}".
-                format("User", "Group", "Permissions", "Size", "Description"), end='')
+                format("User", "Group", "Mode", "Size", "Description"), end='')
         if verbose:
             print(" {0:36}".format("UUID"), end='')
         if int(p.state()) != Sos.PART_STATE_DETACHED:
@@ -133,14 +133,14 @@ def print_table(p, hdr=True, ftr=False, verbose=False):
         gid = gid.gr_name
     except:
         gid = p.gid()
-    perm = Permission(p.perm())
+    mode = Mode(p.mode())
     accessed = dt.datetime.fromtimestamp(stat.accessed)
     modified = dt.datetime.fromtimestamp(stat.modified)
 
     if int(p.state()) != Sos.PART_STATE_DETACHED:
         print("{0:18} {1:10} ".format(p.name(), str(p.state())), end='')
     print("{0:24} {1:24} {2:12} {3:10} {4:36}". \
-            format(uid, gid, str(perm), fmt_size(stat.size), p.desc()), end='')
+            format(uid, gid, str(mode), fmt_size(stat.size), p.desc()), end='')
     if verbose:
         print(" {0:36}".format(str(p.uuid())), end='')
     if int(p.state()) != Sos.PART_STATE_DETACHED:
@@ -158,13 +158,13 @@ def print_json(p, hdr=True, ftr=False):
     stat = p.stat()
     uid = p.uid()
     gid = p.gid()
-    perm = Permission(p.perm())
+    mode = Mode(p.mode())
     accessed = dt.datetime.fromtimestamp(stat.accessed)
     accessed = accessed.strftime("%m/%d/%y %H:%M:%S")
     modified = dt.datetime.fromtimestamp(stat.modified)
     modified = modified.strftime("%m/%d/%y %H:%M:%S")
     print(f'{{ "name": "{p.name()}", "state" : "{str(p.state())}", '
-          f'"uid" : {uid}, "gid" : {gid}, "perm" : "{str(perm)}", '
+          f'"uid" : {uid}, "gid" : {gid}, "mode" : "{str(mode)}", '
           f'"access" : "{accessed}", "modified" : "{modified}", '
           f'"size" : {stat.size}, "path" : "{p.path()}", '
           f'"description" : "{p.desc()}", ',
@@ -184,7 +184,7 @@ if __name__ == "__main__":
     actions.add_argument("--create", action="store_true",
                          help="Create a new partition. ")
     actions.add_argument("--set", action="store_true",
-                         help="Set user-id, group-id, and permission bits"
+                         help="Set user-id, group-id, and access mode mask"
                             "for accessing a partition's contents.")
     actions.add_argument("--attach", action="store_true",
                          help="Attach a partition to a container.")

@@ -137,7 +137,7 @@ struct dsos_part_spec {
     long state;         /* Partition state */
     long user_id;       /* owning user id */
     long group_id;      /* owning group id */
-    long perm;          /* permission mask */
+    long mode;		/* mode mask */
 };
 
 /* Result for API that return partitions */
@@ -251,6 +251,7 @@ program SOSDB {
 	int PART_STATE_SET(dsos_container_id, dsos_part_id, long part_state) = 305;
 	int PART_CHOWN(dsos_container_id, dsos_part_id, long user_id, long group_id) = 306;
 	int PART_CHMOD(dsos_container_id, dsos_part_id, long perm) = 307;
+	int PART_DESC_SET(dsos_container_id, dsos_part_id, string desc) = 308;
 
 	/* Iterator operations */
 	dsos_iter_res ITER_CREATE(dsos_container_id, dsos_schema_id, dsos_attr_name) = ITERATOR_OPS;

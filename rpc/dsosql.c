@@ -92,12 +92,13 @@ int create_schema(cmd_t, av_list_t avl);
 int show_schema(cmd_t, av_list_t avl);
 int create_part(cmd_t, av_list_t avl);
 int show_part(cmd_t, av_list_t avl);
-int show_command(cmd_t, av_list_t avl);
+int show_index_command(cmd_t, av_list_t avl);
 int quit_command(cmd_t, av_list_t avl);
 int import_csv(cmd_t, av_list_t avl);
 int help_command(cmd_t, av_list_t avl);
 int select_command(cmd_t, av_list_t avl);
 int set_option(cmd_t, av_list_t avl);
+int set_part(cmd_t, av_list_t avl);
 
 /* A structure which contains information on the commands this program
    can understand. */
@@ -111,8 +112,9 @@ enum dsosql_command_id_e {
 	SHOW_PART_CMD,
 	IMPORT_CMD,
 	SELECT_CMD,
-	SHOW_CMD,
-	SET_CMD,
+	SHOW_INDEX_CMD,
+	SET_OPTION_CMD,
+	SET_PART_CMD,
 	HELP_CMD,
 	HELP_CMD_2,
 	LAST_CMD,
@@ -128,19 +130,14 @@ struct cmd_s commands[] = {
 		}
 	},
 	[OPEN_CMD] = {"open", open_container,
-		"open path PATH [perm PERM] [mode MODE]",
+		"open path PATH [create true|false] [mode MODE]",
 		"\n\tOpen the container located at PATH"
-		"\n\tPERM Specifies the access rights of the client"
-		"\n\t\tRO     The client has read-only access to the container"
-		"\n\t\tRW     The client has read-write acccess to the container"
-		"\n\t\tCREATE The container should be created if it does not already exist"
-		"\n\t\t       and implies read-write access."
-		"\n\tMODE Specifies the access mode bits of the container (in octal)"
-		"\n\t     if CREATE is specified as PERM",
+		"\n\tPATH Specifies the path to the container\n"
+		"\n\tMODE Specifies the access mode bits of the container (in octal)",
 		3,
 		{
 			{ SOS_TYPE_STRING, "path"},
-			{ SOS_TYPE_STRING, "perm"},
+			{ SOS_TYPE_STRING, "create"},
 			{ SOS_TYPE_UINT32, "mode"}
 		}
 	},
@@ -165,7 +162,7 @@ struct cmd_s commands[] = {
 			{ SOS_TYPE_STRING, "regex" },
 		}
 	},
-	[SET_CMD] = { "set", set_option,
+	[SET_OPTION_CMD] = { "set", set_option,
 		"set [ format FORMAT ] [ limit INT ]",
 		"\n\tSets the format and/or limit options used to format result output."
 		"\n\tFORMAT is one of 'table', 'csv', or 'json'"
@@ -188,9 +185,9 @@ struct cmd_s commands[] = {
 			{ SOS_TYPE_STRING, "name" },
 			{ SOS_TYPE_STRING, "desc" },
 			{ SOS_TYPE_STRING, "path" },
-			{ SOS_TYPE_STRING, "perm" },
-			{ SOS_TYPE_STRING, "user" },
-			{ SOS_TYPE_STRING, "group" },
+			{ SOS_TYPE_STRING, "mode" },
+			{ SOS_TYPE_STRING, "uid" },
+			{ SOS_TYPE_STRING, "gid" },
 		}
 	},
 	[SHOW_PART_CMD] = { "show_part", show_part,
@@ -200,6 +197,22 @@ struct cmd_s commands[] = {
 		{
 			{ SOS_TYPE_STRING, "name" },
 			{ SOS_TYPE_STRING, "regex" },
+		}
+	},
+	[SET_PART_CMD] = {
+		"set_part", set_part,
+		"set_part name NAME [desc STRING] "
+		"[create TRUE|FALSE] [mode OCTAL] "
+		"[uid UID] [gid GID]",
+		"n\tSetting the attributes of a partition requires the NAME",
+		6,
+		{
+			{ SOS_TYPE_STRING, "name" },
+			{ SOS_TYPE_STRING, "state" },
+			{ SOS_TYPE_STRING, "desc" },
+			{ SOS_TYPE_STRING, "mode" },
+			{ SOS_TYPE_STRING, "uid" },
+			{ SOS_TYPE_STRING, "gid" },
 		}
 	},
 	[IMPORT_CMD] = {"import_csv", import_csv,
@@ -220,12 +233,12 @@ struct cmd_s commands[] = {
 		"\n\tINDEX\t- The index that will govern the order of the objects returned by the query"
 		"\n\tINT\t- The maximum number of records that will be returned by the query",
 	},
-	[SHOW_CMD] = {"show", show_command,
-		"show index NAME from SCHEMA-NAME",
-		"Display information about a DSOSD object.",
+	[SHOW_INDEX_CMD] = {"show_index", show_index_command,
+		"show_index name INDEX-NAME from SCHEMA-NAME",
+		"Display information about a DSOSD index.",
 		2,
 		{
-			{ SOS_TYPE_STRING, "index", },
+			{ SOS_TYPE_STRING, "name", },
 			{ SOS_TYPE_STRING, "from", },
 		}
 	},
@@ -714,7 +727,7 @@ static void index_row(FILE *outp, sos_schema_t schema, sos_obj_t obj, struct col
 	fprintf(outp, "\n");
 }
 
-int show_command(cmd_t cmd, av_list_t avl)
+int show_index_command(cmd_t cmd, av_list_t avl)
 {
 	dsos_res_t res;
 	av_t av;
@@ -742,9 +755,9 @@ int show_command(cmd_t cmd, av_list_t avl)
 	}
 	sos_schema_t schema = dsos_schema_local(dschema);
 
-	av = av_find(avl, "index");
+	av = av_find(avl, "name");
 	if (!av) {
-		printf("The 'index' atttribute is required.\n");
+		printf("The 'name' atttribute is required.\n");
 		goto out;
 	}
 	attr_name = av->value_str;
@@ -794,7 +807,7 @@ int show_command(cmd_t cmd, av_list_t avl)
 int open_container(cmd_t cmd, av_list_t avl)
 {
 	char *path;
-	sos_perm_t perm;
+	sos_perm_t perm = SOS_PERM_RW;
 	int mode;
 	av_t av;
 
@@ -809,24 +822,18 @@ int open_container(cmd_t cmd, av_list_t avl)
 		return 0;
 	}
 	path = av->value_str;
-	av = av_find(avl, "perm");
-	if (av) {
-		if (strstr(av->value_str, "ro"))
-			perm = SOS_PERM_RD;
-		else
-			perm = SOS_PERM_RW;
-		if (strstr(av->value_str, "create"))
-			perm = SOS_PERM_CREAT | SOS_PERM_RW;
-	} else {
-		perm = SOS_PERM_RW;
-	}
-	av = av_find(avl, "mode");
-	if (av) {
-		mode = strtol(av->name, NULL, 0);
-	} else {
-		mode = 0660;
-	}
 
+	av = av_find(avl, "create");
+	if (av) {
+		if (0 == strcasecmp(av->value_str, "true"))
+			perm |= SOS_PERM_CREAT;
+		av = av_find(avl, "mode");
+		if (av) {
+			mode = strtol(av->value_str, NULL, 0);
+		} else {
+			mode = 0664;
+		}
+	}
 	g_cont = dsos_container_open(g_session, path, perm, mode);
 	if (!g_cont) {
 		perror(NULL);
@@ -938,21 +945,22 @@ static const char *mask_to_str(uint32_t mask)
 
 void print_part_hdr()
 {
-	printf("%-24s %-40s %8s %8s %10s\n",
-		"Name", "Description", "UID", "GID", "Permission");
-	printf("------------------------ "
+	printf("%-24s %-8s %-40s %8s %8s %10s\n",
+	       "Name", "State", "Description", "UID", "GID", "Permission");
+	printf("------------------------ -------- "
 		"---------------------------------------- "
 		"-------- -------- -------------\n");
 }
 
 void print_part(dsos_part_t part)
 {
-	printf("%-24s %-40s %8d %8d %10s\n",
-		dsos_part_name(part),
-		dsos_part_desc(part),
-		dsos_part_uid(part),
-		dsos_part_gid(part),
-		mask_to_str(dsos_part_perm(part)));
+	printf("%-24s %-8s %-40s %8d %8d %10s\n",
+	       dsos_part_name(part),
+	       dsos_part_state_str(part),
+	       dsos_part_desc(part),
+	       dsos_part_uid(part),
+	       dsos_part_gid(part),
+	       mask_to_str(dsos_part_mode(part)));
 }
 
 int show_part(cmd_t cmd, av_list_t avl)
@@ -1026,6 +1034,87 @@ int show_part(cmd_t cmd, av_list_t avl)
 	return 0;
 }
 
+int set_part(cmd_t cmd, av_list_t avl)
+{
+	dsos_res_t res;
+	av_t av;
+	int rc;
+
+	if (!g_cont) {
+		printf("You cannot query partitions before you open a container\n");
+		goto out;
+	}
+
+	av = av_find(avl, "name");
+	if (!av) {
+		printf("The 'name' attribute is required.\n");
+		goto out;
+	}
+
+	char *part_name = av->value_str;
+	dsos_part_t part = dsos_part_by_name(g_cont, part_name);
+	if (!part) {
+		printf("The partition '%s' could not be found.\n", part_name);
+		goto out;
+	}
+	av = av_find(avl, "desc");
+	if (av) {
+		/* Set the partition description */
+		rc = dsos_part_desc_set(part, av->value_str);
+		if (rc) {
+			printf("Error %d setting the partition description.\n");
+			goto out;
+		}
+	}
+	av = av_find(avl, "state");
+	if (av) {
+		/* Set the partition state */
+		sos_part_state_t state;
+		if (0 == strcasecmp(av->value_str, "offline"))
+			rc = dsos_part_state_set(part, SOS_PART_STATE_OFFLINE);
+		else if (0 == strcasecmp(av->value_str, "active"))
+			rc = dsos_part_state_set(part, SOS_PART_STATE_ACTIVE);
+		else if (0 == strcasecmp(av->value_str, "primary"))
+			rc = dsos_part_state_set(part, SOS_PART_STATE_PRIMARY);
+		else
+			rc = EINVAL;
+		if (rc) {
+			printf("Error %d setting the partition state.\n", rc);
+			goto out;
+		}
+	}
+	av = av_find(avl, "mode");
+	if (av) {
+		int mode = (int)strtol(av->value_str, NULL, 0);
+		/* Set the partition permission */
+		rc = dsos_part_chmod(part, mode);
+		if (rc) {
+			printf("Error %d setting partition access to %o.\n", mode);
+			goto out;
+		}
+	}
+	av = av_find(avl, "uid");
+	if (av) {
+		uid_t uid = strtol(av->value_str, NULL, 0);
+		gid_t gid;
+
+		av = av_find(avl, "gid");
+		if (!av) {
+			printf("The 'user' and 'group' attributes must be set together.\n");
+			goto out;
+		}
+		gid = strtol(av->value_str, NULL, 0);
+		/* Set the partition owner */
+		rc = dsos_part_chown(part, uid, gid);
+		if (rc) {
+			printf("Error %d setting partition ownership to %ld:%ld.\n");
+			goto out;
+		}
+	}
+ out:
+	return 0;
+}
+
 int create_part(cmd_t cmd, av_list_t avl)
 {
 	av_t av;
@@ -1063,7 +1152,7 @@ int create_part(cmd_t cmd, av_list_t avl)
 	path = av->value_str;
 
 	struct passwd *pwd;
-	av = av_find(avl, "user");
+	av = av_find(avl, "uid");
 	if (!av) {
 		uid = getuid();
 	} else {
@@ -1080,7 +1169,7 @@ int create_part(cmd_t cmd, av_list_t avl)
 	}
 
 	struct group *grp;
-	av = av_find(avl, "group");
+	av = av_find(avl, "gid");
 	if (!av) {
 		gid = getgid();
 	} else {
@@ -1097,14 +1186,14 @@ int create_part(cmd_t cmd, av_list_t avl)
 		}
 	}
 
-	av = av_find(avl, "perm");
+	av = av_find(avl, "mode");
 	if (!av) {
 		perm = 0660;
 	} else {
 		perm = strtol(av->value_str, NULL, 0);
 	}
 	if (perm == 0) {
-		printf("The 'perm' value cannot be 0.\n");
+		printf("The 'mode' value cannot be 0.\n");
 		goto err;
 	}
 	dsos_part_t part = dsos_part_create(g_cont, name, path, desc, uid, gid, perm);

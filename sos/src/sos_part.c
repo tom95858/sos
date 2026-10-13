@@ -579,14 +579,8 @@ int sos_part_chmod(sos_part_t part, int mode)
 sos_perm_t sos_part_be_get(sos_part_t part)
 {
 	ods_perm_t be = ods_backend_type_get(part->obj_ods);
-	switch (be) {
-	case ODS_BE_MMAP:
-		return SOS_BE_MMOS;
-	case ODS_BE_LSOS:
-		return SOS_BE_LSOS;
-	default:
-		return SOS_BE_MMOS;
-	}
+	assert(be);
+	return be;
 }
 struct iter_args {
 	double start;
@@ -1396,7 +1390,7 @@ uid_t sos_part_gid(sos_part_t part)
  *
  * @param part The partition handle
  */
-int sos_part_perm(sos_part_t part)
+int sos_part_mode(sos_part_t part)
 {
 	return SOS_PART_UDATA(part->udata_obj)->mode;
 }

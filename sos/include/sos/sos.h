@@ -489,7 +489,7 @@ int sos_part_stat(sos_part_t part, sos_part_stat_t stat);
 int sos_part_verify(char *path, FILE *fp);
 uid_t sos_part_uid(sos_part_t part);
 gid_t sos_part_gid(sos_part_t part);
-int sos_part_perm(sos_part_t part);
+int sos_part_mode(sos_part_t part);
 size_t sos_part_remap_schema_uuid(sos_part_t part, const char *dst_path, const char *src_path);
 
 typedef char sos_obj_ref_str_t[37+32];

@@ -75,6 +75,7 @@ typedef struct dsos_client_request_s {
 		REQ_PART_STATE_SET,
 		REQ_PART_CHOWN,
 		REQ_PART_CHMOD,
+		REQ_PART_DESC_SET,
 		REQ_TRANSACTION_BEGIN,
 		REQ_TRANSACTION_END,
 		REQ_OBJ_CREATE,
@@ -148,24 +149,27 @@ typedef struct dsos_client_request_s {
 		} part_by_uuid;
 
 		struct part_state_set_rqst_s {
-			dsos_container_t cont;
 			dsos_part_t part;
 			sos_part_state_t state;
 			int res;
 		} part_state_set;
 
+		struct part_desc_set_rqst_s {
+			dsos_part_t part;
+			char *desc;
+			int res;
+		} part_desc_set;
+
 		struct part_chown_rqst_s {
-			dsos_container_t cont;
+			dsos_part_t part;
 			uid_t uid;
 			gid_t gid;
-			dsos_part_t part;
 			int res;
 		} part_chown;
 
 		struct part_chmod_rqst_s {
-			dsos_container_t cont;
-			int mode;
 			dsos_part_t part;
+			int mode;
 			int res;
 		} part_chmod;
 
@@ -417,7 +421,7 @@ static void format_request_va(dsos_client_request_t request, va_list ap)
 		request->part_create.spec.desc = va_arg(ap, char *);
 		request->part_create.spec.user_id = va_arg(ap, uid_t);
 		request->part_create.spec.group_id = va_arg(ap, gid_t);
-		request->part_create.spec.perm = va_arg(ap, long);
+		request->part_create.spec.mode = va_arg(ap, long);
 		break;
 	case REQ_PART_QUERY:
 		memset(&request->part_query, 0, sizeof(request->part_query));
@@ -438,22 +442,24 @@ static void format_request_va(dsos_client_request_t request, va_list ap)
 		break;
 	case REQ_PART_STATE_SET:
 		memset(&request->part_state_set, 0, sizeof(request->part_state_set));
-		request->part_state_set.cont = va_arg(ap, dsos_container_t);
 		request->part_state_set.part = va_arg(ap, dsos_part_t);
 		request->part_state_set.state = va_arg(ap, sos_part_state_t);
 		break;
 	case REQ_PART_CHOWN:
 		memset(&request->part_chown, 0, sizeof(request->part_chown));
-		request->part_chown.cont = va_arg(ap, dsos_container_t);
 		request->part_chown.part = va_arg(ap, dsos_part_t);
 		request->part_chown.uid = va_arg(ap, uid_t);
 		request->part_chown.gid = va_arg(ap, gid_t);
 		break;
 	case REQ_PART_CHMOD:
 		memset(&request->part_chmod, 0, sizeof(request->part_chmod));
-		request->part_chmod.cont = va_arg(ap, dsos_container_t);
 		request->part_chmod.part = va_arg(ap, dsos_part_t);
 		request->part_chmod.mode = va_arg(ap, int);
+		break;
+	case REQ_PART_DESC_SET:
+		memset(&request->part_desc_set, 0, sizeof(request->part_desc_set));
+		request->part_desc_set.part = va_arg(ap, dsos_part_t);
+		request->part_desc_set.desc = va_arg(ap, char *);
 		break;
 	case REQ_QUERY_CREATE:
 		memset(&request->query_create.res, 0, sizeof(request->query_create.res));
@@ -792,6 +798,83 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		if (rqst->part_by_uuid.res.error) {
 			g_last_err = rqst->part_by_uuid.res.error;
 			err_msg =  rqst->part_by_uuid.res.dsos_part_res_u.error_msg;
+			goto op_err;
+		}
+		break;
+	case REQ_PART_STATE_SET:
+		memset(&rqst->part_state_set.res, 0, sizeof(rqst->part_state_set.res));
+		pthread_mutex_lock(&client->rpc_lock);
+		rqst->rpc_err =
+			part_state_set_1(rqst->part_state_set.part->cont->handles[client->client_id],
+					      rqst->part_state_set.part->handles[client->client_id],
+					      rqst->part_state_set.state,
+					      &rqst->part_state_set.res,
+					      client->client);
+		pthread_mutex_unlock(&client->rpc_lock);
+		op_name = "part_state_set_1";
+		if (rqst->rpc_err != RPC_SUCCESS)
+			goto rpc_err;
+		if (rqst->part_state_set.res) {
+			g_last_err = rqst->part_state_set.res;
+			err_msg =  "part_sate_set error";
+			goto op_err;
+		}
+		break;
+	case REQ_PART_DESC_SET:
+		memset(&rqst->part_desc_set.res, 0, sizeof(rqst->part_desc_set.res));
+		pthread_mutex_lock(&client->rpc_lock);
+		rqst->rpc_err =
+			part_desc_set_1(rqst->part_desc_set.part->cont->handles[client->client_id],
+					rqst->part_desc_set.part->handles[client->client_id],
+					rqst->part_desc_set.desc,
+					&rqst->part_desc_set.res,
+					client->client);
+		pthread_mutex_unlock(&client->rpc_lock);
+		op_name = "part_desc_set_1";
+		if (rqst->rpc_err != RPC_SUCCESS)
+			goto rpc_err;
+		if (rqst->part_desc_set.res) {
+			g_last_err = rqst->part_desc_set.res;
+			err_msg =  "part_desc_set error";
+			goto op_err;
+		}
+		break;
+	case REQ_PART_CHMOD:
+		memset(&rqst->part_chmod.res, 0, sizeof(rqst->part_chmod.res));
+		pthread_mutex_lock(&client->rpc_lock);
+		rqst->rpc_err =
+			part_chmod_1(rqst->part_chmod.part->cont->handles[client->client_id],
+				     rqst->part_chmod.part->handles[client->client_id],
+				     rqst->part_chmod.mode,
+				     &rqst->part_desc_set.res,
+				     client->client);
+		pthread_mutex_unlock(&client->rpc_lock);
+		op_name = "part_chmod_1";
+		if (rqst->rpc_err != RPC_SUCCESS)
+			goto rpc_err;
+		if (rqst->part_chmod.res) {
+			g_last_err = rqst->part_chmod.res;
+			err_msg =  "part_chmod_1 error";
+			goto op_err;
+		}
+		break;
+	case REQ_PART_CHOWN:
+		memset(&rqst->part_chown.res, 0, sizeof(rqst->part_chown.res));
+		pthread_mutex_lock(&client->rpc_lock);
+		rqst->rpc_err =
+			part_chown_1(rqst->part_chown.part->cont->handles[client->client_id],
+				     rqst->part_chown.part->handles[client->client_id],
+				     rqst->part_chown.uid,
+				     rqst->part_chown.gid,
+				     &rqst->part_desc_set.res,
+				     client->client);
+		pthread_mutex_unlock(&client->rpc_lock);
+		op_name = "part_chown_1";
+		if (rqst->rpc_err != RPC_SUCCESS)
+			goto rpc_err;
+		if (rqst->part_chown.res) {
+			g_last_err = rqst->part_chown.res;
+			err_msg =  "part_chown_1 error";
 			goto op_err;
 		}
 		break;
@@ -1516,10 +1599,10 @@ void dsos_part_free(dsos_part_t part)
 }
 
 dsos_part_t dsos_part_create(dsos_container_t cont,
-				const char *name,
-				const char *path,
-				const char *desc,
-				uid_t uid, gid_t gid, int perm)
+			     const char *name,
+			     const char *path,
+			     const char *desc,
+			     uid_t uid, gid_t gid, int mode)
 {
 	dsos_res_t res;
 	int rc;
@@ -1528,7 +1611,7 @@ dsos_part_t dsos_part_create(dsos_container_t cont,
 		return NULL;
 	dsos_res_init(cont->sess, &res);
 	rc = submit_wait(cont->sess, -1, part_create_complete_fn, &res,
-			 REQ_PART_CREATE, cont, part, name, path, desc, uid, gid, perm);
+			 REQ_PART_CREATE, cont, part, name, path, desc, uid, gid, mode);
 	if (rc)
 		goto err_0;
 	return part;
@@ -1809,6 +1892,38 @@ const char *dsos_part_desc(dsos_part_t part)
 	return part->spec->desc;
 }
 
+static int
+part_desc_set_complete_fn(dsos_client_t client,
+			  dsos_client_request_t request,
+			  dsos_res_t *res)
+{
+	int derr = 0;
+
+	if (request->rpc_err) {
+		derr = RPC_ERROR(request->rpc_err);
+	} else {
+		derr = request->part_desc_set.res;
+	}
+	if (!res->any_err)
+		res->any_err = derr;
+
+	res->res[client->client_id] = derr;
+	xdr_free((xdrproc_t)xdr_int, (char *)&request->part_desc_set.res);
+	return 0;
+}
+
+int dsos_part_desc_set(dsos_part_t part, const char *desc)
+{
+	dsos_res_t res;
+	int rc;
+	dsos_res_init(part->cont->sess, &res);
+	rc = submit_wait(part->cont->sess, -1, part_desc_set_complete_fn, &res,
+			 REQ_PART_DESC_SET, part, desc);
+	if (rc)
+		return rc;
+	return res.any_err;
+}
+
 const char *dsos_part_path(dsos_part_t part)
 {
 	return part->spec->path;
@@ -1829,14 +1944,30 @@ gid_t dsos_part_gid(dsos_part_t part)
 	return part->spec->group_id;
 }
 
-int dsos_part_perm(dsos_part_t part)
+int dsos_part_mode(dsos_part_t part)
 {
-	return part->spec->perm;
+	return part->spec->mode;
 }
 
 sos_part_state_t dsos_part_state(dsos_part_t part)
 {
 	return part->spec->state;
+}
+
+static const char *part_state_str[] = {
+	[SOS_PART_STATE_OFFLINE] = "OFFLINE",
+	[SOS_PART_STATE_ACTIVE] = "ACTIVE",
+	[SOS_PART_STATE_PRIMARY] = "PRIMARY",
+	[SOS_PART_STATE_BUSY] = "BUSY",
+	[SOS_PART_STATE_DETACHED] = "DETACHED"
+};
+
+const char *dsos_part_state_str(dsos_part_t part)
+{
+	if ((part->spec->state < 0) ||
+	    (part->spec->state >= sizeof(part_state_str) / sizeof(part_state_str[0])))
+		return "INVALID";
+	return part_state_str[part->spec->state];
 }
 
 /*
@@ -1864,9 +1995,15 @@ static void x_clear(struct timespec *ts)
  * In all cases, DSOS maintains data consistency between storage
  * servers.
  *
- * The \c timeout parameter is used to limit time that a client wishes
- * to wait for another client's transaction to end. The caller must check
+ * The \c timeout parameter is used to limit the time that a client will
+ * wait for another client's transaction to end. The caller must check
  * the return code to ensure that a transaction was successffully begun.
+ *
+ * Within a transaction boundary, all requests to the server are queued. When
+ * the application calls dsos_transaction_end, all queued requests are sent to
+ * the server in a batch. This ensures that all requests are sent or no
+ * requests are sent. The server ensures that all requests succeed or no
+ * request succeed.
  *
  * @param cont The container handle
  * @param timeout Pointer to a timespec structure specifying how long to
@@ -2878,7 +3015,7 @@ int dsos_query_select(dsos_query_t query, const char *clause)
 	if (res.any_err == 0)
 		query->state = DSOS_QUERY_SELECT;
 	else
-		snprintf(g_last_errmsg, sizeof(g_last_errmsg), query->err_msg);
+		snprintf(g_last_errmsg, sizeof(g_last_errmsg), "%s", query->err_msg);
 	return res.any_err;
 }
 

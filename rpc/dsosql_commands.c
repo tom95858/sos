@@ -403,10 +403,16 @@ int dsosql_import_schema(dsos_container_t cont, char *schema_dict)
 
 	js_dict = json_loads(schema_dict, 0, &error);
 	if (!js_dict) {
-		printf("Error parsing the schema dictionary:\n");
-		printf("    %s\n", error.text);
-		printf("    %s\n", error.source);
-		printf("    %*s\n", error.column, "^");
+		printf("Error parsing container JSON buffer:\n");
+		printf("  Message : %s\n", error.text);
+		printf("  Line    : %d\n", error.line);
+		printf("  Column  : %d\n", error.column);
+		long pos = error.position - error.column;
+		if (pos < 0)
+			pos = 0;
+		char *e = &schema_dict[pos];
+		printf("    Text   : %s\n", e);
+		printf("    %*s\n", error.column + 10, "^");
 		rc = EINVAL;
 		goto err;
 	}
