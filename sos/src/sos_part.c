@@ -579,8 +579,14 @@ int sos_part_chmod(sos_part_t part, int mode)
 sos_perm_t sos_part_be_get(sos_part_t part)
 {
 	ods_perm_t be = ods_backend_type_get(part->obj_ods);
-	assert(be);
-	return be;
+	switch (be) {
+	case ODS_BE_MMAP:
+		return SOS_BE_MMOS;
+	case ODS_BE_LSOS:
+		return SOS_BE_LSOS;
+	default:
+		assert(0 == "Invalid partition type.");
+	}
 }
 struct iter_args {
 	double start;
@@ -773,6 +779,7 @@ static int __refresh_part_list(sos_t sos, uid_t euid, gid_t egid, int acc)
 	struct deleted_part *dpart;
 	sos_part_t part;
 	ods_obj_t part_obj;
+	ods_obj_t part_obj_prev;
 	int new;
 	int rc = 0;
 	LIST_HEAD(deleted_part_head, deleted_part) del_part_list =
@@ -782,9 +789,20 @@ static int __refresh_part_list(sos_t sos, uid_t euid, gid_t egid, int acc)
 		sos_ref_put(&sos->primary_part->ref_count, "primary_part");
 		sos->primary_part = NULL;
 	}
+	part_obj_prev = NULL;
 	for (part_obj = __sos_part_ref_first(sos);
 	     part_obj; part_obj = __sos_part_ref_next(sos, part_obj)) {
+		if (part_obj == part_obj_prev) {
+			ods_obj_put(part_obj);
+			rc = EBADF;
+			sos_error("The partition table is corrupted. "
+				  "'%s' appears in the table more than once.\n",
+				  SOS_PART_REF(part_obj)->path);
+			goto err;
+		}
 		new = 1;
+		sos_info("Opening partition '%s'\n",
+			 SOS_PART_REF(part_obj)->path);
 		/* Check if we already have this partition in the list*/
 		TAILQ_FOREACH(part, &sos->part_list, entry) {
 			if (strcmp(part->path, SOS_PART_REF(part_obj)->path)) {
@@ -846,6 +864,7 @@ static int __refresh_part_list(sos_t sos, uid_t euid, gid_t egid, int acc)
 	if (part_obj)
 		ods_obj_put(part_obj);
 	sos->part_gn = SOS_PART_REF_UDATA(sos->part_ref_udata)->gen;
+ err:
 	return rc;
 }
 
@@ -2116,4 +2135,82 @@ size_t sos_part_reindex(sos_part_t part,
 	if (rc)
 		errno = rc;
 	return uarg.visited_count;
+}
+
+struct copy_obj_iter_args_s {
+	struct ods_rbt *rbt;
+	sos_part_t part_src;
+	sos_part_t part_dst;
+	sos_part_copy_callback_fn cb_fn;
+	void *cb_arg;
+	size_t cb_skip_count;
+	long copy_count;	/* Number of objects copied */
+};
+
+static int copy_obj_callback_fn(sos_part_t part_src,
+				ods_obj_t ods_src_obj, sos_obj_t sos_src_obj,
+				void *arg)
+{
+	sos_obj_t sos_dst_obj;
+	struct copy_obj_iter_args_s *uarg = arg;
+	int rc = 0;
+
+	if (!sos_src_obj)
+		return ENOENT;
+
+	sos_dst_obj = sos_obj_malloc(sos_obj_schema(sos_src_obj));
+	if (!sos_dst_obj)
+		return ENOMEM;
+
+	sos_obj_copy(sos_dst_obj, sos_src_obj);
+	sos_obj_commit_part(sos_dst_obj, uarg->part_dst);
+	sos_obj_index(sos_dst_obj);
+
+	sos_obj_put(sos_dst_obj);
+	sos_obj_put(sos_src_obj);
+
+	uarg->copy_count += 1;
+	if (uarg->cb_skip_count && (0 == (uarg->copy_count % uarg->cb_skip_count)))
+		rc = uarg->cb_fn(uarg->part_dst, part_src, uarg->cb_arg, uarg->copy_count);
+
+	return rc;
+}
+
+size_t sos_part_copy(sos_part_t part_dst, sos_part_t part_src,
+		     sos_part_copy_callback_fn callback_fn, void *callback_arg,
+		     size_t skip_count)
+{
+	char path[PATH_MAX-8];
+	char tmp_obj_path[PATH_MAX];
+	char tmp_pg_path[PATH_MAX];
+	struct copy_obj_iter_args_s uarg;
+	struct ods_rbt rbt;
+	sos_schema_t s;
+	sos_attr_t a;
+	sos_t sos = part_src->sos;
+	if (!sos) {
+		errno = EINVAL;
+		return 0;
+	}
+
+	/* Cannot copy the primary partition */
+	sos_part_state_t state = sos_part_state(part_src);
+	if (state != SOS_PART_STATE_ACTIVE) {
+		errno = EINVAL;
+		return 0;
+	}
+
+	ods_rbt_init(&rbt, uuid_comparator, NULL);
+	uarg.rbt = &rbt;
+	uarg.copy_count = 0;
+	uarg.part_src = part_src;
+	uarg.part_dst = part_dst;
+	uarg.cb_fn = callback_fn;
+	uarg.cb_arg = callback_arg;
+	uarg.cb_skip_count = skip_count;
+
+	int rc = sos_part_obj_iter(part_src, NULL, copy_obj_callback_fn, &uarg);
+	if (rc)
+		errno = rc;
+	return uarg.copy_count;
 }

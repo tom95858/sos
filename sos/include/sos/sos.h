@@ -572,6 +572,47 @@ size_t sos_part_reindex(sos_part_t part,
 			sos_part_reindex_callback_fn callback_fn, void *callback_arg,
 			size_t obj_count);
 
+
+/**
+ * \brief The callback function periodically invoked by the
+ * sos_part_copy() function.
+ *
+ * \param part_dst The destination partition handle
+ * \param part_src The source partition handle
+ * \param arg The callback_arg provided by the caller to the
+ * sos_part_copy() function.
+ * \return !0 to cease iterating or zero to continue iterating
+ */
+typedef int (*sos_part_copy_callback_fn)(sos_part_t part_dst,
+					 sos_part_t part_src,
+					 void *arg, uint64_t obj_count);
+
+/**
+ * \brief Copy all of the objects in a partition to another partition
+ *
+ * This function iterates through all of the objects in the source partition
+ * and copies and indexes the object in the destination partition.
+ *
+ * If the source  partition is large, this function may take a very
+ * long time; so a callback function can be specified that is called every
+ * \c obj_count times an object is copied.  This is convenient for
+ * providing a way to report status to the caller.
+ *
+ * The partition must be part of a container in order to be
+ * copied.
+ *
+ * \param part_dst The destination partition handle.
+ * \param part_src The destination partition handle.
+ * \param callback_fn The callback function. This may be NULL
+ * \param callback_arg A parameter provided to the callback function
+ * \param skip_count The number of objects to skip for each invocation
+ * of the callback function.
+ * \returns The number of objects reindexed.
+ */
+size_t sos_part_copy(sos_part_t part_dst, sos_part_t part_src,
+		     sos_part_copy_callback_fn callback_fn, void *callback_arg,
+		     size_t skip_count);
+
 /** @} */
 /** @} */
 

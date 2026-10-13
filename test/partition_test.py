@@ -185,6 +185,7 @@ class PartitionTest(SosTestCase):
         ai.release()
 
         # Import a 2nd partition that is now in both containers
+        print("2")
         c.part_attach("2-too", self.db.path() + "/2")
         p1 = c.part_by_name("2-too")
         self.assertNotEqual(p1, None)

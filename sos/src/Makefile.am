@@ -60,3 +60,7 @@ sos_part_reindex_SOURCES = sos_part_reindex.c
 sos_part_reindex_LDADD = ../../ods/src/libods.la libsos.la -luuid
 bin_PROGRAMS += sos_part_reindex
 
+sos_part_copy_SOURCES = sos_part_copy.c
+sos_part_copy_LDADD = ../../ods/src/libods.la libsos.la
+bin_PROGRAMS += sos_part_copy
+

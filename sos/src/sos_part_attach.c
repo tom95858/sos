@@ -170,6 +170,11 @@ int main(int argc, char **argv)
 		exit(1);
 	}
 
+	if (!part_path) {
+		if (0 == asprintf(&part_path, "%s/%s", cont_path, name)) {
+			usage(argc, argv);
+		}
+	}
 	rc = attach_part(sos, name, part_path, desc);
 	if (rc)
 		exit(1);

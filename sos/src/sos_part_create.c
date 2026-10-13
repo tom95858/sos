@@ -43,15 +43,13 @@
 /**
  * \page sos_part_create Create a Partition
  *
- * sos_part_create -C <container> [-s <state>] [-p <path>] part_name
+ * sos_part_create -p PATH -d DESC -o OCTAL [-s {mmos|lsos}]
  *
- * @param "-C PATH" The *PATH* to the Container. This option is required.
- * @param "-s STATE" The *STATE* of the new partition. This paramter is optional.
- * The default initial state is *offline*. The STATE is one of *primary*, *active*,
- * or *offline*.
- * @param "-p PATH" The *PATH* to the parition. This parameter is optional. The
- * default path is the container path.
- * @param part_name The name of the partition.
+ * @param "-p PATH" The *PATH* to the parition.
+ * @param "-d DESC" A description to include in the partition
+ * @param "-o OCTAL" The creation mode bits for files in the partition
+ * @param "-s BE The backend storage policy which is one of lsos or mmos.
+ *        The default is mmos.
  */
 #include <sys/time.h>
 #include <string.h>
@@ -75,10 +73,10 @@ struct option long_options[] = {
 
 void usage(int argc, char *argv[])
 {
-	printf("sos_part_create -p <path> -d <desc>\n");
-	printf("    -p <path>	Optional partition path. The container path is used by default.\n");
+	printf("sos_part_create -p <path> -d <desc> -s [\"lsos\"|\"mmos\"]\n");
+	printf("    -p <path>	Partition path.\n");
 	printf("    -d <desc>   A description of the partition's contents.\n");
-	printf("    -s <name>   Storage strategy: MMOS or LSOS");
+	printf("    -s <name>   Storage strategy: MMOS or LSOS\n");
 	printf("    -o <mode>   File creation mode bits in octal. See open(2)\n");
 	exit(1);
 }
@@ -110,6 +108,7 @@ int main(int argc, char **argv)
 				fprintf(stderr, "Invalid storage policy '%s'\n", optarg);
 				usage(argc, argv);
 			}
+			break;
 		case '?':
 		default:
 			usage(argc, argv);
@@ -121,7 +120,9 @@ int main(int argc, char **argv)
 	}
 	sos_part_t part = sos_part_open(path, o_perm | SOS_PERM_CREAT, o_mode, desc);
 	if (!part) {
-		fprintf(stderr, "sos_part_create: The partition could not be created, error %s\n", strerror(errno));
+		fprintf(stderr,
+			"sos_part_create: The partition could not be "
+			"created, error %s\n", strerror(errno));
 		rc = errno;
 	} else {
 		sos_part_put(part);
