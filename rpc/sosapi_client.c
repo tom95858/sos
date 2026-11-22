@@ -61,6 +61,7 @@ typedef struct dsos_client_request_s {
 	dsos_client_t client;
 	enum clnt_stat rpc_err;
 	dsos_completion_t completion;			/* shared between multiple requests */
+	int detached;		/* nobody waits; the request thread frees it */
 
 	enum dsos_client_request_type_e {
 		REQ_CONTAINER_OPEN = 1,
@@ -365,7 +366,9 @@ static inline void dsos_res_init(dsos_session_t sess, dsos_res_t *res) {
 
 void submit_request(dsos_client_t client, dsos_client_request_t request)
 {
-	__sync_fetch_and_add(&request->completion->count, 1);
+	pthread_mutex_lock(&request->completion->lock);
+	request->completion->count += 1;
+	pthread_mutex_unlock(&request->completion->lock);
 	pthread_mutex_lock(&client->request_q_lock);
 	TAILQ_INSERT_TAIL(&client->request_q, request, r_link);
 	pthread_mutex_unlock(&client->request_q_lock);
@@ -542,11 +545,14 @@ int submit_wait(dsos_session_t sess, uint64_t client_mask,
 		va_end(ap);
 
 		LIST_INSERT_HEAD(&wait_list, request, w_link);
+		completion->count += 1;
 	}
-	va_end(ap);
 
+	/*
+	 * The count is final before any request is queued, so a
+	 * request thread can't drive it to zero early.
+	 */
 	LIST_FOREACH(request, &wait_list, w_link) {
-		__sync_fetch_and_add(&request->completion->count, 1);
 		pthread_mutex_lock(&request->client->request_q_lock);
 		TAILQ_INSERT_TAIL(&request->client->request_q, request, r_link);
 		pthread_mutex_unlock(&request->client->request_q_lock);
@@ -936,6 +942,61 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 	return g_last_err;
 }
 
+static void free_obj_list(dsos_obj_entry *obj_e)
+{
+	dsos_obj_entry *next;
+	while (obj_e) {
+		next = obj_e->next;
+		free(obj_e->value.dsos_obj_value_val);
+		free(obj_e);
+		obj_e = next;
+	}
+}
+
+/*
+ * Free a request that nobody is waiting for (object create, update
+ * and delete requests queued during a transaction).
+ */
+static void free_detached_request(dsos_client_request_t rqst)
+{
+	switch (rqst->kind) {
+	case REQ_OBJ_CREATE:
+		free_obj_list(rqst->obj_create.obj_entry);
+		xdr_free((xdrproc_t)xdr_dsos_obj_create_res, (char *)&rqst->obj_create.res);
+		break;
+	case REQ_OBJ_UPDATE:
+		free_obj_list(rqst->obj_update.obj_entry);
+		break;
+	case REQ_OBJ_DELETE:
+		free_obj_list(rqst->obj_delete.obj_entry);
+		break;
+	default:
+		break;
+	}
+	pthread_mutex_destroy(&rqst->completion->lock);
+	pthread_cond_destroy(&rqst->completion->cond);
+	free(rqst->completion);
+	free(rqst);
+}
+
+static void complete_request(dsos_client_request_t rqst)
+{
+	dsos_completion_t completion = rqst->completion;
+	if (rqst->detached) {
+		free_detached_request(rqst);
+		return;
+	}
+	/*
+	 * Decrement and signal while holding the lock; otherwise the
+	 * waiter can test the count, we decrement and broadcast, and
+	 * then the waiter sleeps forever.
+	 */
+	pthread_mutex_lock(&completion->lock);
+	if (0 == --completion->count)
+		pthread_cond_broadcast(&completion->cond);
+	pthread_mutex_unlock(&completion->lock);
+}
+
 #define REQUEST_PROC_TIMEOUT 2	/* 2 seconds */
 static void *request_proc_fn(void *arg)
 {
@@ -945,11 +1006,11 @@ static void *request_proc_fn(void *arg)
 	int rc;
 next:
 	clock_gettime(CLOCK_REALTIME, &to);
-	to.tv_nsec += REQUEST_PROC_TIMEOUT;
+	to.tv_sec += REQUEST_PROC_TIMEOUT;
 	rc = sem_timedwait(&client->request_sem, &to);
 	if (client->shutdown)
 		goto out;
-	if (rc == ETIMEDOUT)
+	if (rc && (errno == ETIMEDOUT || errno == EINTR))
 		goto next;
 	pthread_mutex_lock(&client->request_q_lock);
 	while (!TAILQ_EMPTY(&client->request_q)) {
@@ -960,8 +1021,7 @@ next:
 		rc = send_request(client, rqst);
 		if (IS_RPC_ERROR(rc))
 			printf("Error %d sending RPC. Msg is '%s'\n", rc, dsos_last_errmsg());
-		if (0 == __sync_sub_and_fetch(&rqst->completion->count, 1))
-			pthread_cond_broadcast(&rqst->completion->cond);
+		complete_request(rqst);
 		pthread_mutex_lock(&client->request_q_lock);
 	}
 	pthread_mutex_unlock(&client->request_q_lock);
@@ -1343,7 +1403,7 @@ dsos_schema_by_uuid(dsos_container_t cont, const uuid_t uuid)
 		return NULL;
 	dsos_res_init(cont->sess, &res);
 	rc = submit_wait(cont->sess, -1, schema_by_uuid_complete_fn, &res,
-			 REQ_SCHEMA_BY_UUID, uuid, schema);
+			 REQ_SCHEMA_BY_UUID, cont, uuid, schema);
 	if (rc)
 		goto err_0;
 	return schema;
@@ -1977,20 +2037,24 @@ int dsos_transaction_end(dsos_container_t cont)
 
 	/* Tell the server that we're starting a transaction */
 	dsos_res_init(sess, &res);
+	dsos_timespec x_timeout = { 0, 0 };
 	rc = submit_wait(cont->sess, -1, transaction_begin_complete_fn, &res,
-			REQ_TRANSACTION_BEGIN, cont);
+			REQ_TRANSACTION_BEGIN, cont, x_timeout);
 	if (rc)
 		goto out;
 	/* Move all the queued requests to the request queue */
 	for (client_id = 0; client_id < sess->client_count; client_id++) {
 		client = &sess->clients[client_id];
+		pthread_mutex_lock(&client->x_queue_lock);
 		pthread_mutex_lock(&client->request_q_lock);
 		while (!TAILQ_EMPTY(&client->x_queue)) {
 			rqst = TAILQ_FIRST(&client->x_queue);
 			TAILQ_REMOVE(&client->x_queue, rqst, x_link);
 			TAILQ_INSERT_TAIL(&client->request_q, rqst, r_link);
+			sem_post(&client->request_sem);
 		}
 		pthread_mutex_unlock(&client->request_q_lock);
+		pthread_mutex_unlock(&client->x_queue_lock);
 	}
 	/*
 	 * Tell the client threads to flush their request queues and wait
@@ -2089,7 +2153,7 @@ int dsos_obj_create(dsos_container_t cont, dsos_part_t part,
 		pthread_mutex_init(&completion->lock, NULL);
 		pthread_cond_init(&completion->cond, NULL);
 
-		rqst = malloc(sizeof *rqst);
+		rqst = calloc(1, sizeof *rqst);
 		if (!rqst) {
 			free(completion);
 			goto enomem;
@@ -2098,6 +2162,7 @@ int dsos_obj_create(dsos_container_t cont, dsos_part_t part,
 		rqst->obj_create.cont_id = cont->handles[client_id];
 		rqst->kind = REQ_OBJ_CREATE;
 		rqst->obj_create.obj_entry = obj_e;
+		rqst->detached = 1;
 		TAILQ_INSERT_TAIL(&client->x_queue, rqst, x_link);
 		client->request_count += 1.0;
 	}
@@ -2171,7 +2236,7 @@ int dsos_obj_update(dsos_container_t cont, sos_obj_t obj)
 	pthread_mutex_init(&completion->lock, NULL);
 	pthread_cond_init(&completion->cond, NULL);
 
-	rqst = malloc(sizeof *rqst);
+	rqst = calloc(1, sizeof *rqst);
 	if (!rqst) {
 		free(completion);
 		goto enomem;
@@ -2179,6 +2244,7 @@ int dsos_obj_update(dsos_container_t cont, sos_obj_t obj)
 	rqst->completion = completion;
 	rqst->kind = REQ_OBJ_UPDATE;
 	rqst->obj_update.obj_entry = obj_e;
+	rqst->detached = 1;
 	TAILQ_INSERT_TAIL(&client->x_queue, rqst, x_link);
 	client->request_count += 1.0;
 	pthread_mutex_unlock(&client->x_queue_lock);
@@ -2255,7 +2321,7 @@ int dsos_obj_delete(dsos_container_t cont, sos_obj_t obj)
 	pthread_mutex_init(&completion->lock, NULL);
 	pthread_cond_init(&completion->cond, NULL);
 
-	rqst = malloc(sizeof *rqst);
+	rqst = calloc(1, sizeof *rqst);
 	if (!rqst) {
 		free(completion);
 		goto enomem;
@@ -2263,6 +2329,7 @@ int dsos_obj_delete(dsos_container_t cont, sos_obj_t obj)
 	rqst->completion = completion;
 	rqst->kind = REQ_OBJ_DELETE;
 	rqst->obj_delete.obj_entry = obj_e;
+	rqst->detached = 1;
 	TAILQ_INSERT_TAIL(&client->x_queue, rqst, x_link);
 	client->request_count += 1.0;
 	pthread_mutex_unlock(&client->x_queue_lock);
@@ -2893,6 +2960,15 @@ query_next_complete_fn(dsos_client_t client,
 	sos_obj_t obj;
 	sos_obj_ref_t *obj_ref;
 
+	if (request->rpc_err || request->query_next.res.error) {
+		/*
+		 * On error the result union holds error_msg, not the
+		 * object array. This server has no more data.
+		 */
+		request->query_next.query->counts[client->client_id] = -1;
+		xdr_free((xdrproc_t)xdr_dsos_query_next_res, (char *)&request->query_next.res);
+		return 0;
+	}
 	/* Build the objects from the array */
 	entry_count = request->query_next.res.dsos_query_next_res_u.result.obj_array.obj_array_len;
 	for (count = 0; count < entry_count; count++) {
@@ -2951,7 +3027,7 @@ static sos_obj_t query_obj(dsos_query_t query, struct ods_rbn *rbn)
 	query->counts[client_id] -= 1;
 	if (0 == query->counts[client_id]) {
 		rc = query_obj_add(query, 1L << client_id);
-		if (rc) {
+		if (rc || query->counts[client_id] <= 0) {
 			errno = ENOENT;
 			/* This client is exausted, -1 means empty */
 			query->counts[client_id] = -1;
@@ -3074,6 +3150,7 @@ static sos_obj_t __client_index_find(dsos_index_find_action_t act,
 
 	obj_e = &obj_res.dsos_obj_array_res_u.obj_array.obj_array_val[count];
 	obj = sos_obj_from_entry(client_id, dschema->schema, obj_e);
+	xdr_free((xdrproc_t)xdr_dsos_obj_array_res, (char *)&obj_res);
 	return obj;
 }
 

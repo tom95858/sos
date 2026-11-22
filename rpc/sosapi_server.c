@@ -51,7 +51,16 @@ static char *get_container_path(char *name)
 	return entry->path;
 }
 
+static pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
+static void __read_directory(void);
 static void read_directory(void)
+{
+	pthread_mutex_lock(&dir_lock);
+	__read_directory();
+	pthread_mutex_unlock(&dir_lock);
+}
+
+static void __read_directory(void)
 {
 	const char *path = getenv("DSOSD_DIRECTORY");
 	const char *server_id = getenv("DSOSD_SERVER_ID");
@@ -122,6 +131,9 @@ static void read_directory(void)
 
 struct dsos_session {
 	uint64_t handle;
+	int ref_count;		/* tree reference + one per request in progress */
+	int closed;		/* removed from the client tree */
+	pthread_mutex_t x_lock;	/* protects the transaction times */
 	SVCXPRT *xprt;
 	struct timespec open_time;
 	struct timespec acc_time;
@@ -153,6 +165,8 @@ struct dsos_object {
 
 struct dsos_iter {
 	uint64_t handle;
+	int ref_count;
+	pthread_mutex_t lock;	/* serializes use of the sos_iter_t */
 	dsos_container_id cont_id;
 	dsos_schema_id schema_id;
 	sos_iter_t iter;
@@ -180,6 +194,8 @@ struct dsos_part {
 
 struct dsos_query {
 	uint64_t handle;
+	int ref_count;
+	pthread_mutex_t lock;	/* serializes use of the AST and its sos_iter_t */
 	enum dsos_query_state_e {
 		DSOSQ_STATE_INIT = 0,
 		DSOSQ_STATE_BEGIN,
@@ -244,24 +260,39 @@ static bool_t authenticate_request(struct svc_req *rqstp, const char *op)
 	return TRUE;
 }
 
-static void query_destroy(struct dsos_session *client, struct dsos_query *query);
+static void put_query(struct dsos_query *query);
+static void put_iter(struct dsos_iter *iter);
 
-static void session_close(struct dsos_session *client)
+/*
+ * Session lifetime
+ *
+ * A session is referenced by the client tree and by every request
+ * that is using it (get_client()/put_client()). session_close()
+ * removes the session from the tree and drops the tree reference;
+ * the session is freed when the last request releases it. This lets
+ * a client disconnect while another thread is still servicing a
+ * request on the same session.
+ */
+static void session_free(struct dsos_session *client)
 {
-	/* Remove the client from the client tree */
-	pthread_mutex_lock(&client_tree_lock);
-	ods_rbt_del(&client_tree, &client->rbn);
-	pthread_mutex_unlock(&client_tree_lock);
+	struct ods_rbn *rbn;
 
 	/* Clean up any open iterators */
-	struct ods_rbn *rbn;
 	rbn = ods_rbt_min(&client->iter_tree);
 	while (rbn) {
-		ods_rbt_del(&client->iter_tree, rbn);
 		struct dsos_iter *iter = container_of(rbn, struct dsos_iter, rbn);
-		sos_iter_free(iter->iter);
-		free(iter);
+		ods_rbt_del(&client->iter_tree, rbn);
+		put_iter(iter);
 		rbn = ods_rbt_min(&client->iter_tree);
+	}
+
+	/* Free up any query */
+	rbn = ods_rbt_min(&client->query_tree);
+	while (rbn) {
+		struct dsos_query *query = container_of(rbn, struct dsos_query, rbn);
+		ods_rbt_del(&client->query_tree, rbn);
+		put_query(query);
+		rbn = ods_rbt_min(&client->query_tree);
 	}
 
 	/* Free any cached schema */
@@ -287,17 +318,51 @@ static void session_close(struct dsos_session *client)
 		rbn = ods_rbt_min(&client->part_id_tree);
 	}
 
-	/* Free up any query */
-	rbn = ods_rbt_min(&client->query_tree);
-	while (rbn) {
-		struct dsos_query *query = container_of(rbn, struct dsos_query, rbn);
-		query_destroy(client, query);
-		rbn = ods_rbt_min(&client->query_tree);
-	}
 	/* Close the container */
 	sos_container_close(client->sos, SOS_COMMIT_SYNC);
 
 	free(client);
+}
+
+static struct dsos_session *get_client(dsos_container_id handle)
+{
+	struct ods_rbn *rbn;
+	struct dsos_session *client = NULL;
+	pthread_mutex_lock(&client_tree_lock);
+	rbn = ods_rbt_find(&client_tree, &handle);
+	if (!rbn)
+		goto out;
+	client = container_of(rbn, struct dsos_session, rbn);
+	__sync_add_and_fetch(&client->ref_count, 1);
+out:
+	pthread_mutex_unlock(&client_tree_lock);
+	return client;
+}
+
+static void put_client(struct dsos_session *client)
+{
+	if (!client)
+		return;
+	if (0 == __sync_sub_and_fetch(&client->ref_count, 1))
+		session_free(client);
+}
+
+/*
+ * Remove the session from the client tree and drop the tree's
+ * reference. Safe to call more than once.
+ */
+static void session_close(struct dsos_session *client)
+{
+	int closed;
+	pthread_mutex_lock(&client_tree_lock);
+	closed = client->closed;
+	if (!closed) {
+		client->closed = 1;
+		ods_rbt_del(&client_tree, &client->rbn);
+	}
+	pthread_mutex_unlock(&client_tree_lock);
+	if (!closed)
+		put_client(client);
 }
 
 static void rderr_handler(SVCXPRT *xprt, void *arg)
@@ -367,6 +432,9 @@ open_1_svc(char *path, int perm, int mode, dsos_open_res *res,  struct svc_req *
 		return TRUE;
 	}
 	client->handle = get_next_handle();
+	client->ref_count = 1;	/* The client tree reference */
+	client->closed = 0;
+	pthread_mutex_init(&client->x_lock, NULL);
 	client->xprt = req->rq_xprt;
 	client->sos = sos;
 	client->x_start_time = ZERO_TIME;
@@ -399,22 +467,17 @@ open_1_svc(char *path, int perm, int mode, dsos_open_res *res,  struct svc_req *
 
 bool_t close_1_svc(uint64_t handle, int *res, struct svc_req *req)
 {
-	*res = ENOENT;
-	struct ods_rbn *rbn;
 	struct dsos_session *client;
+	*res = ENOENT;
 	if (!authenticate_request(req, __func__))
 		return FALSE;
-	pthread_mutex_lock(&client_tree_lock);
-	rbn = ods_rbt_find(&client_tree, &handle);
-	if (!rbn)
+	client = get_client(handle);
+	if (!client)
 		goto out;
-	client = container_of(rbn, struct dsos_session, rbn);
 	session_close(client);
-	/* Remove the client from the client tree */
-	ods_rbt_del(&client_tree, rbn);
+	put_client(client);
 	*res = 0;
 out:
-	pthread_mutex_unlock(&client_tree_lock);
 	return TRUE;
 }
 
@@ -456,86 +519,71 @@ bool_t destroy_1_svc(char *path, int *res, struct svc_req *req)
 
 bool_t commit_1_svc(uint64_t handle, int *res, struct svc_req *req)
 {
+	struct dsos_session *client;
 	if (!authenticate_request(req, __func__))
 		return FALSE;
 	*res = ENOENT;
-	struct ods_rbn *rbn;
-	struct dsos_session *client;
-	pthread_mutex_lock(&client_tree_lock);
-	rbn = ods_rbt_find(&client_tree, &handle);
-	if (!rbn)
+	client = get_client(handle);
+	if (!client)
 		goto out;
-	client = container_of(rbn, struct dsos_session, rbn);
 	clock_gettime(CLOCK_REALTIME, &client->acc_time);
 	sos_container_commit(client->sos, SOS_COMMIT_SYNC);
+	put_client(client);
 	*res = 0;
 out:
-	pthread_mutex_unlock(&client_tree_lock);
 	return TRUE;
 }
 
 bool_t transaction_begin_1_svc(dsos_container_id cont, dsos_timespec tv, dsos_transaction_res *res, struct svc_req *rqstp)
 {
+	struct dsos_session *client;
 	if (!authenticate_request(rqstp, __func__))
 		return FALSE;
 	res->error = 0;
-	struct ods_rbn *rbn;
-	struct dsos_session *client;
-	pthread_mutex_lock(&client_tree_lock);
-	rbn = ods_rbt_find(&client_tree, &cont);
-	if (!rbn)
+	client = get_client(cont);
+	if (!client)
 		goto out;
-	client = container_of(rbn, struct dsos_session, rbn);
+	pthread_mutex_lock(&client->x_lock);
 	if (client->x_start_time.tv_sec) {
 		res->error = EBUSY;
-		res->dsos_transaction_res_u.error_msg = NULL;
-		goto out;
+		res->dsos_transaction_res_u.error_msg = strdup("A transaction is already open");
+	} else {
+		clock_gettime(CLOCK_REALTIME, &client->x_start_time);
+		client->x_end_time = ZERO_TIME;
 	}
-	clock_gettime(CLOCK_REALTIME, &client->x_start_time);
-	client->x_end_time = ZERO_TIME;
+	pthread_mutex_unlock(&client->x_lock);
+	put_client(client);
 out:
-	pthread_mutex_unlock(&client_tree_lock);
 	return TRUE;
 }
 
 bool_t transaction_end_1_svc(dsos_container_id cont, dsos_transaction_res *res, struct svc_req *rqstp)
 {
+	struct dsos_session *client;
 	if (!authenticate_request(rqstp, __func__))
 		return FALSE;
 	res->error = 0;
-	struct ods_rbn *rbn;
-	struct dsos_session *client;
-	pthread_mutex_lock(&client_tree_lock);
-	rbn = ods_rbt_find(&client_tree, &cont);
-	if (!rbn)
+	client = get_client(cont);
+	if (!client)
 		goto out;
-	client = container_of(rbn, struct dsos_session, rbn);
+	pthread_mutex_lock(&client->x_lock);
 	if (client->x_end_time.tv_sec) {
 		res->error = EINVAL;
-		res->dsos_transaction_res_u.error_msg = NULL;
-		goto out;
+		res->dsos_transaction_res_u.error_msg = strdup("No transaction is open");
+		pthread_mutex_unlock(&client->x_lock);
+		goto put;
 	}
 	client->x_start_time = ZERO_TIME;
+	pthread_mutex_unlock(&client->x_lock);
 	sos_container_commit(client->sos, SOS_COMMIT_SYNC);
+	pthread_mutex_lock(&client->x_lock);
 	clock_gettime(CLOCK_REALTIME, &client->x_end_time);
+	pthread_mutex_unlock(&client->x_lock);
+put:
+	put_client(client);
 out:
-	pthread_mutex_unlock(&client_tree_lock);
 	return TRUE;
 }
-static struct dsos_session *get_client(dsos_container_id handle)
-{
-	struct ods_rbn *rbn;
-	struct dsos_session *client = NULL;
-	pthread_mutex_lock(&client_tree_lock);
-	rbn = ods_rbt_find(&client_tree, &handle);
-	if (!rbn)
-		goto out;
-	client = container_of(rbn, struct dsos_session, rbn);
-out:
-	pthread_mutex_unlock(&client_tree_lock);
-	return client;
-}
-static void put_client(struct dsos_session *client) {}
 
 static struct dsos_schema *get_schema(struct dsos_session *client, dsos_schema_id schema_handle)
 {
@@ -571,12 +619,24 @@ static void put_part(struct dsos_part *part) {}
 	struct ods_rbn *iter_rbn;
 	pthread_mutex_lock(&client->iter_tree_lock);
 	iter_rbn = ods_rbt_find(&client->iter_tree, &iter_handle);
-	if (iter_rbn)
+	if (iter_rbn) {
 		iter = container_of(iter_rbn, struct dsos_iter, rbn);
+		__sync_add_and_fetch(&iter->ref_count, 1);
+	}
 	pthread_mutex_unlock(&client->iter_tree_lock);
 	return iter;
 }
-static void put_iter(struct dsos_iter *iter) {}
+
+static void put_iter(struct dsos_iter *iter)
+{
+	if (!iter)
+		return;
+	if (0 == __sync_sub_and_fetch(&iter->ref_count, 1)) {
+		sos_iter_free(iter->iter);
+		pthread_mutex_destroy(&iter->lock);
+		free(iter);
+	}
+}
 
 static struct dsos_query *get_query(struct dsos_session *client, dsos_query_id query_id)
 {
@@ -584,23 +644,59 @@ static struct dsos_query *get_query(struct dsos_session *client, dsos_query_id q
 	struct ods_rbn *query_rbn;
 	pthread_mutex_lock(&client->query_tree_lock);
 	query_rbn = ods_rbt_find(&client->query_tree, &query_id);
-	if (query_rbn)
+	if (query_rbn) {
 		query = container_of(query_rbn, struct dsos_query, rbn);
+		__sync_add_and_fetch(&query->ref_count, 1);
+	}
 	pthread_mutex_unlock(&client->query_tree_lock);
 	return query;
 }
-static void put_query(struct dsos_query *query) {}
+
+static void put_query(struct dsos_query *query)
+{
+	if (!query)
+		return;
+	if (0 == __sync_sub_and_fetch(&query->ref_count, 1)) {
+		if (query->ast)
+			ast_destroy(query->ast);
+		pthread_mutex_destroy(&query->lock);
+		free(query);
+	}
+}
+
+/*
+ * Locked lookups in the per-session caches. Cached schema and
+ * partitions are only freed when the session is freed, so the
+ * pointers remain valid while the caller holds a session reference.
+ */
+static void *tree_find(pthread_mutex_t *lock, struct ods_rbt *tree,
+		       const void *key, size_t rbn_offset)
+{
+	struct ods_rbn *rbn;
+	pthread_mutex_lock(lock);
+	rbn = ods_rbt_find(tree, key);
+	pthread_mutex_unlock(lock);
+	if (!rbn)
+		return NULL;
+	return (char *)rbn - rbn_offset;
+}
+#define find_schema(_c_, _tree_, _key_, _rbn_) \
+	((struct dsos_schema *)tree_find(&(_c_)->schema_tree_lock, &(_c_)->_tree_, \
+		(_key_), offsetof(struct dsos_schema, _rbn_)))
+#define find_part(_c_, _tree_, _key_, _rbn_) \
+	((struct dsos_part *)tree_find(&(_c_)->part_tree_lock, &(_c_)->_tree_, \
+		(_key_), offsetof(struct dsos_part, _rbn_)))
 
 static struct dsos_schema *
 cache_schema(struct dsos_session *client, sos_schema_t schema)
 {
-	struct dsos_schema *dschema;
+	struct dsos_schema *dschema, *found;
+	struct ods_rbn *rbn;
+
 	/* See if it's already cached */
-	pthread_mutex_lock(&client->schema_tree_lock);
-	struct ods_rbn *rbn = ods_rbt_find(&client->schema_name_tree, sos_schema_name(schema));
-	pthread_mutex_unlock(&client->schema_tree_lock);
-	if (rbn)
-		return container_of(rbn, struct dsos_schema, name_rbn);
+	found = find_schema(client, schema_name_tree, sos_schema_name(schema), name_rbn);
+	if (found)
+		return found;
 	dschema = malloc(sizeof *dschema);
 	if (!dschema)
 		return NULL;
@@ -610,6 +706,14 @@ cache_schema(struct dsos_session *client, sos_schema_t schema)
 	dschema->spec->id = dschema->handle = get_next_handle();
 	dschema->schema = schema;
 	pthread_mutex_lock(&client->schema_tree_lock);
+	/* Another thread may have cached it while we built the spec */
+	rbn = ods_rbt_find(&client->schema_name_tree, dschema->spec->name);
+	if (rbn) {
+		pthread_mutex_unlock(&client->schema_tree_lock);
+		dsos_spec_free(dschema->spec);
+		free(dschema);
+		return container_of(rbn, struct dsos_schema, name_rbn);
+	}
 	/* Id tree */
 	ods_rbn_init(&dschema->id_rbn, &dschema->handle);
 	ods_rbt_ins(&client->schema_id_tree, &dschema->id_rbn);
@@ -673,6 +777,7 @@ bool_t schema_create_1_svc(dsos_container_id cont_id, dsos_schema_spec spec, dso
 	res->error = 0;
 	res->dsos_schema_res_u.spec = dsos_schema_spec_dup(&spec);
 	assert(res->dsos_schema_res_u.spec);
+	put_client(client);
 	return TRUE;
 out_2:
 	sos_schema_free(schema);
@@ -696,12 +801,11 @@ bool_t schema_find_by_id_1_svc(dsos_container_id cont_id, dsos_schema_id schema_
 		goto out_0;
 	}
 
-	rbn = ods_rbt_find(&client->schema_id_tree, &schema_id);
-	if (!rbn) {
+	dschema = find_schema(client, schema_id_tree, &schema_id, id_rbn);
+	if (!dschema) {
 		res->error = ENOENT;
 		goto out_1;
 	}
-	dschema = container_of(rbn, struct dsos_schema, id_rbn);
 	res->error = 0;
 	res->dsos_schema_res_u.spec = dsos_schema_spec_dup(dschema->spec);
 out_1:
@@ -730,10 +834,9 @@ bool_t schema_find_by_name_1_svc(dsos_container_id cont_id, char *name,
 		goto out_0;
 	}
 
-	rbn = ods_rbt_find(&client->schema_name_tree, name);
-	if (rbn) {
+	dschema = find_schema(client, schema_name_tree, name, name_rbn);
+	if (dschema) {
 		res->error = 0;
-		dschema = container_of(rbn, struct dsos_schema, name_rbn);
 		res->dsos_schema_res_u.spec = dsos_schema_spec_dup(dschema->spec);
 		if (!res->dsos_schema_res_u.spec) {
 			res->error = errno ? errno : EINVAL;
@@ -788,10 +891,9 @@ bool_t schema_find_by_uuid_1_svc(dsos_container_id cont_id, char *uuid, dsos_sch
 		goto out_0;
 	}
 
-	rbn = ods_rbt_find(&client->schema_uuid_tree, uuid);
-	if (rbn) {
+	dschema = find_schema(client, schema_uuid_tree, uuid, uuid_rbn);
+	if (dschema) {
 		res->error = 0;
-		dschema = container_of(rbn, struct dsos_schema, uuid_rbn);
 		res->dsos_schema_res_u.spec = dsos_schema_spec_dup(dschema->spec);
 		goto out_1;
 	}
@@ -839,6 +941,7 @@ bool_t schema_query_1_svc(dsos_container_id cont_id, dsos_schema_query_res *res,
 		res->dsos_schema_query_res_u.names.names_val[count] = strdup(sos_schema_name(schema));
 		count += 1;
 	}
+	put_client(client);
 out_0:
 	return TRUE;
 }
@@ -846,16 +949,14 @@ out_0:
 static struct dsos_part *
 cache_part(struct dsos_session *client, sos_part_t part)
 {
-	struct dsos_part *dpart;
+	struct dsos_part *dpart, *found;
+	struct ods_rbn *rbn;
 	const char *name = sos_part_name(part);
-	uuid_t uuid;
-	sos_part_uuid(part, uuid);
+
 	/* See if it's already cached */
-	pthread_mutex_lock(&client->part_tree_lock);
-	struct ods_rbn *rbn = ods_rbt_find(&client->part_name_tree, name);
-	pthread_mutex_unlock(&client->part_tree_lock);
-	if (rbn)
-		return container_of(rbn, struct dsos_part, name_rbn);
+	found = find_part(client, part_name_tree, name, name_rbn);
+	if (found)
+		return found;
 	dpart = malloc(sizeof *dpart);
 	if (!dpart)
 		return NULL;
@@ -870,14 +971,23 @@ cache_part(struct dsos_session *client, sos_part_t part)
 	dpart->spec.id = dpart->handle;
 
 	pthread_mutex_lock(&client->part_tree_lock);
+	/* Another thread may have cached it while we built the spec */
+	rbn = ods_rbt_find(&client->part_name_tree, dpart->spec.name);
+	if (rbn) {
+		pthread_mutex_unlock(&client->part_tree_lock);
+		sos_part_put(dpart->part);
+		xdr_free((xdrproc_t)xdr_dsos_part_spec, (char *)&dpart->spec);
+		free(dpart);
+		return container_of(rbn, struct dsos_part, name_rbn);
+	}
 	/* Id tree */
 	ods_rbn_init(&dpart->id_rbn, &dpart->handle);
 	ods_rbt_ins(&client->part_id_tree, &dpart->id_rbn);
-	/* Name tree */
-	ods_rbn_init(&dpart->name_rbn, (char *)name);
+	/* Name tree, keyed on the spec's copy of the name */
+	ods_rbn_init(&dpart->name_rbn, dpart->spec.name);
 	ods_rbt_ins(&client->part_name_tree, &dpart->name_rbn);
-	/* UUID tree */
-	ods_rbn_init(&dpart->uuid_rbn, uuid);
+	/* UUID tree, keyed on the spec's copy of the UUID (not a stack copy) */
+	ods_rbn_init(&dpart->uuid_rbn, dpart->spec.uuid);
 	ods_rbt_ins(&client->part_uuid_tree, &dpart->uuid_rbn);
 	pthread_mutex_unlock(&client->part_tree_lock);
 
@@ -1059,10 +1169,9 @@ bool_t part_find_by_name_1_svc(dsos_container_id cont_id, char *name,
 		res->dsos_part_res_u.error_msg = strdup(err_msg);
 		goto out_0;
 	}
-	rbn = ods_rbt_find(&client->part_name_tree, name);
-	if (rbn) {
+	dpart = find_part(client, part_name_tree, name, name_rbn);
+	if (dpart) {
 		res->error = 0;
-		dpart = container_of(rbn, struct dsos_part, name_rbn);
 		goto copy_spec;
 	}
 	part = sos_part_by_name(client->sos, name);
@@ -1121,10 +1230,9 @@ bool_t part_find_by_uuid_1_svc(dsos_container_id cont_id, char *uuid,
 		goto out_0;
 	}
 
-	rbn = ods_rbt_find(&client->part_uuid_tree, uuid);
-	if (rbn) {
+	dpart = find_part(client, part_uuid_tree, uuid, uuid_rbn);
+	if (dpart) {
 		res->error = 0;
-		dpart = container_of(rbn, struct dsos_part, uuid_rbn);
 		goto copy_spec;
 	}
 	part = sos_part_by_uuid(client->sos, (unsigned char *)uuid);
@@ -1177,12 +1285,11 @@ bool_t part_state_set_1_svc(dsos_container_id cont_id, dsos_part_id part_id, lon
 		*res = EINVAL;
 		goto out_0;
 	}
-	rbn = ods_rbt_find(&client->part_id_tree, &part_id);
-	if (!rbn) {
+	dpart = find_part(client, part_id_tree, &part_id, id_rbn);
+	if (!dpart) {
 		*res = ENOENT;
 		goto out_1;
 	}
-	dpart = container_of(rbn, struct dsos_part, id_rbn);
 	*res = sos_part_state_set(dpart->part, part_state);
 out_1:
 	put_client(client);
@@ -1204,12 +1311,11 @@ bool_t part_chown_1_svc(dsos_container_id cont_id, dsos_part_id part_id,
 		*res = EINVAL;
 		goto out_0;
 	}
-	rbn = ods_rbt_find(&client->part_id_tree, &part_id);
-	if (!rbn) {
+	dpart = find_part(client, part_id_tree, &part_id, id_rbn);
+	if (!dpart) {
 		*res = ENOENT;
 		goto out_1;
 	}
-	dpart = container_of(rbn, struct dsos_part, id_rbn);
 	*res = sos_part_chown(dpart->part, uid, gid);
 out_1:
 	put_client(client);
@@ -1233,12 +1339,11 @@ bool_t part_chmod_1_svc(dsos_container_id cont_id, dsos_part_id part_id,
 		goto out_0;
 	}
 
-	rbn = ods_rbt_find(&client->part_id_tree, &part_id);
-	if (!rbn) {
+	dpart = find_part(client, part_id_tree, &part_id, id_rbn);
+	if (!dpart) {
 		*res = ENOENT;
 		goto out_1;
 	}
-	dpart = container_of(rbn, struct dsos_part, id_rbn);
 	*res = sos_part_chmod(dpart->part, mode);
 out_1:
 	put_client(client);
@@ -1277,137 +1382,104 @@ bool_t part_query_1_svc(dsos_container_id cont_id, dsos_part_query_res *res, str
 		count += 1;
 	}
 	sos_part_iter_free(iter);
-out_0:
-	return TRUE;
-}
-
-bool_t obj_create_1_svc(dsos_obj_array obj_array, dsos_obj_create_res *res, struct svc_req *req)
-{
-	if (!authenticate_request(req, __func__))
-		return FALSE;
-	struct dsos_session *client;
-	struct dsos_schema *schema;
-	dsos_obj_entry *obj_e;
-
-	obj_e = obj_array;
-	while (obj_e) {
-		client = get_client(obj_e->cont_id);
-		if (!client) {
-			res->error = DSOS_ERR_CLIENT;
-			goto out_0;
-		}
-		schema = get_schema(client, obj_e->schema_id);
-		if (!schema) {
-			res->error = DSOS_ERR_SCHEMA;
-			goto out_1;
-		}
-		clock_gettime(CLOCK_REALTIME, &client->acc_time);
-		sos_obj_t obj =
-			sos_obj_new_from_data(
-				schema->schema,
-				obj_e->value.dsos_obj_value_val,
-				obj_e->value.dsos_obj_value_len);
-		if (!obj) {
-			res->error = errno;
-			goto out_2;
-		}
-		struct dsos_part *part = NULL;
-		if (obj_e->part_id)
-			part = get_part(client, obj_e->part_id);
-		sos_obj_commit_part(obj, part ? part->part : NULL);
-		put_part(part);
-		sos_obj_index(obj);
-		sos_obj_put(obj);
-		obj_e = obj_e->next;
-		res->error = 0;
-		res->dsos_obj_create_res_u.obj_id = 0; // object->handle;
-	}
-out_2:
-	put_schema(schema);
-out_1:
 	put_client(client);
 out_0:
-	pthread_mutex_unlock(&client_tree_lock);
 	return TRUE;
 }
 
-bool_t obj_delete_1_svc(dsos_obj_array obj_array, int *res, struct svc_req *req)
-{
-	if (!authenticate_request(req, __func__))
-		return FALSE;
+/*
+ * Per-call cache of the session and schema used by the object
+ * operations so that a batch of objects for the same container
+ * takes one session reference instead of one per object.
+ */
+struct obj_op_ctxt {
 	struct dsos_session *client;
 	struct dsos_schema *schema;
-	dsos_obj_entry *obj_e;
-	union sos_obj_ref_s ref;
-	struct dsos_part * part;
+};
+
+static int obj_op_lookup(struct obj_op_ctxt *ctxt, dsos_obj_entry *obj_e)
+{
+	if (!ctxt->client || ctxt->client->handle != obj_e->cont_id) {
+		put_client(ctxt->client);
+		ctxt->schema = NULL;
+		ctxt->client = get_client(obj_e->cont_id);
+		if (!ctxt->client || !ctxt->client->sos)
+			return DSOS_ERR_CLIENT;
+	}
+	if (!ctxt->schema || ctxt->schema->handle != obj_e->schema_id) {
+		ctxt->schema = get_schema(ctxt->client, obj_e->schema_id);
+		if (!ctxt->schema)
+			return DSOS_ERR_SCHEMA;
+	}
+	return 0;
+}
+
+static void obj_op_done(struct obj_op_ctxt *ctxt)
+{
+	put_schema(ctxt->schema);
+	put_client(ctxt->client);
+	ctxt->schema = NULL;
+	ctxt->client = NULL;
+}
+
+static int __obj_create(struct obj_op_ctxt *ctxt, dsos_obj_entry *obj_e)
+{
+	struct dsos_part *part = NULL;
 	sos_obj_t obj;
+	int rc;
 
-
-	obj_e = obj_array;
-	while (obj_e) {
-		client = get_client(obj_e->cont_id);
-		if (!client) {
-			*res = DSOS_ERR_CLIENT;
-			goto out_0;
-		}
-		if (!client->sos) {
-			*res = DSOS_ERR_CLIENT;
-			goto out_1;
-		}
-		schema = get_schema(client, obj_e->schema_id);
-		if (!schema) {
-			*res = DSOS_ERR_SCHEMA;
-			goto out_1;
-		}
-
-		if (!obj_e->part_id) {
-			*res = DSOS_ERR_PARAMETER;
-			goto out_2;
-		}
-		part = get_part(client, obj_e->part_id);
-		if (!part) {
-			*res = DSOS_ERR_PARAMETER;
-			goto out_2;
-		}
-		clock_gettime(CLOCK_REALTIME, &client->acc_time);
-
-		/* obj from obj_ref */
-		ref.ref.obj = obj_e->obj_ref;
-		sos_part_uuid(part->part, ref.ref.part_uuid);
-		obj = sos_ref_as_obj(client->sos, ref);
-		if (!obj) {
-			*res = ENOENT;
-			goto out_2;
-		}
-
-		sos_obj_remove(obj);
-		sos_obj_delete(obj);
-
-		sos_obj_put(obj);
-		put_part(part);
-
-		/* next object */
-		obj_e = obj_e->next;
-		*res = 0;
-	}
-out_2:
-	put_schema(schema);
-out_1:
-	put_client(client);
-out_0:
-	pthread_mutex_unlock(&client_tree_lock);
-	return TRUE;
+	rc = obj_op_lookup(ctxt, obj_e);
+	if (rc)
+		return rc;
+	clock_gettime(CLOCK_REALTIME, &ctxt->client->acc_time);
+	obj = sos_obj_new_from_data(ctxt->schema->schema,
+				    obj_e->value.dsos_obj_value_val,
+				    obj_e->value.dsos_obj_value_len);
+	if (!obj)
+		return errno ? errno : ENOMEM;
+	if (obj_e->part_id)
+		part = get_part(ctxt->client, obj_e->part_id);
+	sos_obj_commit_part(obj, part ? part->part : NULL);
+	put_part(part);
+	sos_obj_index(obj);
+	sos_obj_put(obj);
+	return 0;
 }
 
-bool_t obj_update_1_svc(dsos_obj_array obj_array, int *res, struct svc_req *req)
+static int __obj_delete(struct obj_op_ctxt *ctxt, dsos_obj_entry *obj_e)
 {
-	if (!authenticate_request(req, __func__))
-		return FALSE;
-	struct dsos_session *client;
-	struct dsos_schema *schema;
-	dsos_obj_entry *obj_e;
 	union sos_obj_ref_s ref;
-	struct dsos_part * part;
+	struct dsos_part *part;
+	sos_obj_t obj;
+	int rc;
+
+	rc = obj_op_lookup(ctxt, obj_e);
+	if (rc)
+		return rc;
+	if (!obj_e->part_id)
+		return DSOS_ERR_PARAMETER;
+	part = get_part(ctxt->client, obj_e->part_id);
+	if (!part)
+		return DSOS_ERR_PARAMETER;
+	clock_gettime(CLOCK_REALTIME, &ctxt->client->acc_time);
+
+	/* obj from obj_ref */
+	ref.ref.obj = obj_e->obj_ref;
+	sos_part_uuid(part->part, ref.ref.part_uuid);
+	put_part(part);
+	obj = sos_ref_as_obj(ctxt->client->sos, ref);
+	if (!obj)
+		return ENOENT;
+	sos_obj_remove(obj);
+	sos_obj_delete(obj);
+	sos_obj_put(obj);
+	return 0;
+}
+
+static int __obj_update(struct obj_op_ctxt *ctxt, dsos_obj_entry *obj_e)
+{
+	union sos_obj_ref_s ref;
+	struct dsos_part *part;
 	sos_obj_t obj, obj_m;
 	sos_attr_t attr;
 	sos_index_t index;
@@ -1416,111 +1488,133 @@ bool_t obj_update_1_svc(dsos_obj_array obj_array, int *res, struct svc_req *req)
 	SOS_VALUE(v);
 	SOS_VALUE(v_m);
 	int reindex;
+	int rc;
 
+	rc = obj_op_lookup(ctxt, obj_e);
+	if (rc)
+		return rc;
+	if (!obj_e->part_id)
+		return DSOS_ERR_PARAMETER;
+	part = get_part(ctxt->client, obj_e->part_id);
+	if (!part)
+		return DSOS_ERR_PARAMETER;
+	clock_gettime(CLOCK_REALTIME, &ctxt->client->acc_time);
 
-	obj_e = obj_array;
-	while (obj_e) {
-		client = get_client(obj_e->cont_id);
-		if (!client) {
-			*res = DSOS_ERR_CLIENT;
-			goto out_0;
-		}
-		if (!client->sos) {
-			*res = DSOS_ERR_CLIENT;
-			goto out_1;
-		}
-		schema = get_schema(client, obj_e->schema_id);
-		if (!schema) {
-			*res = DSOS_ERR_SCHEMA;
-			goto out_1;
-		}
+	/* obj from obj_ref */
+	ref.ref.obj = obj_e->obj_ref;
+	sos_part_uuid(part->part, ref.ref.part_uuid);
+	obj = sos_ref_as_obj(ctxt->client->sos, ref);
+	if (!obj) {
+		put_part(part);
+		return ENOENT;
+	}
 
-		if (!obj_e->part_id) {
-			*res = DSOS_ERR_PARAMETER;
-			goto out_2;
-		}
-		part = get_part(client, obj_e->part_id);
-		if (!part) {
-			*res = DSOS_ERR_PARAMETER;
-			goto out_2;
-		}
-		clock_gettime(CLOCK_REALTIME, &client->acc_time);
-
-		/* obj from obj_ref */
-		ref.ref.obj = obj_e->obj_ref;
-		sos_part_uuid(part->part, ref.ref.part_uuid);
-		obj = sos_ref_as_obj(client->sos, ref);
-		if (!obj) {
-			*res = ENOENT;
-			goto out_2;
-		}
-
-		obj_sz = sos_obj_size(obj);
-		if (obj_sz < obj_e->value.dsos_obj_value_len) {
-			/* need rellocation, just delete the old object
-			 * and create a new one. */
-			sos_obj_remove(obj);
-			sos_obj_delete(obj);
-			obj = sos_obj_new_from_data(schema->schema,
-					obj_e->value.dsos_obj_value_val,
-					obj_e->value.dsos_obj_value_len);
-			if (!obj) {
-				*res = errno;
-				goto out_2;
-			}
-			sos_obj_index(obj);
-			goto next;
-		}
-
-		/* no need for reallocation */
-		/* compare the updates; we may not need reindexing */
-		obj_m = sos_obj_new_from_data(schema->schema,
+	obj_sz = sos_obj_size(obj);
+	if (obj_sz < obj_e->value.dsos_obj_value_len) {
+		/* need rellocation, just delete the old object
+		 * and create a new one. */
+		sos_obj_remove(obj);
+		sos_obj_delete(obj);
+		sos_obj_put(obj);
+		obj = sos_obj_new_from_data(ctxt->schema->schema,
 				obj_e->value.dsos_obj_value_val,
 				obj_e->value.dsos_obj_value_len);
-		reindex = 0;
-		for (attr = sos_schema_attr_first(schema->schema);
-				attr; attr = sos_schema_attr_next(attr)) {
-			index = sos_attr_index(attr);
-			if (!index)
-				continue;
-			sos_value_init(v, obj, attr);
-			sos_value_init(v_m, obj_m, attr);
-			if (sos_value_cmp(v, v_m)) {
-				reindex = 1;
-				sos_value_put(v);
-				sos_value_put(v_m);
-				break;
-			}
+		if (!obj) {
+			put_part(part);
+			return errno ? errno : ENOMEM;
+		}
+		sos_obj_index(obj);
+		goto out;
+	}
+
+	/* no need for reallocation */
+	/* compare the updates; we may not need reindexing */
+	obj_m = sos_obj_new_from_data(ctxt->schema->schema,
+			obj_e->value.dsos_obj_value_val,
+			obj_e->value.dsos_obj_value_len);
+	reindex = 0;
+	for (attr = sos_schema_attr_first(ctxt->schema->schema);
+			attr; attr = sos_schema_attr_next(attr)) {
+		index = sos_attr_index(attr);
+		if (!index)
+			continue;
+		sos_value_init(v, obj, attr);
+		sos_value_init(v_m, obj_m, attr);
+		if (sos_value_cmp(v, v_m)) {
+			reindex = 1;
 			sos_value_put(v);
 			sos_value_put(v_m);
+			break;
 		}
-		sos_obj_put(obj_m);
-
-
-		/* update */
-
-		if (reindex)
-			sos_obj_remove(obj);
-		obj_data = sos_obj_ptr(obj);
-		memcpy(obj_data, obj_e->value.dsos_obj_value_val,
-				 obj_e->value.dsos_obj_value_len);
-		sos_obj_commit_part(obj, part->part);
-		if (reindex)
-			sos_obj_index(obj);
-	next:
-		sos_obj_put(obj);
-		put_part(part);
-
-		/* next object */
-		obj_e = obj_e->next;
-		*res = 0;
+		sos_value_put(v);
+		sos_value_put(v_m);
 	}
-out_2:
-	put_schema(schema);
-out_1:
-	put_client(client);
-out_0:
-	pthread_mutex_unlock(&client_tree_lock);
+	sos_obj_put(obj_m);
+
+	/* update */
+	if (reindex)
+		sos_obj_remove(obj);
+	obj_data = sos_obj_ptr(obj);
+	memcpy(obj_data, obj_e->value.dsos_obj_value_val,
+			 obj_e->value.dsos_obj_value_len);
+	sos_obj_commit_part(obj, part->part);
+	if (reindex)
+		sos_obj_index(obj);
+out:
+	sos_obj_put(obj);
+	put_part(part);
+	return 0;
+}
+
+/*
+ * Apply op to each entry of a linked list of objects. Stops at the
+ * first error, returns that error and the number of objects applied.
+ */
+static int obj_list_apply(dsos_obj_entry *obj_e, u_int *applied,
+			  int (*op)(struct obj_op_ctxt *, dsos_obj_entry *))
+{
+	struct obj_op_ctxt ctxt = { NULL, NULL };
+	int rc = 0;
+	u_int count = 0;
+
+	for (; obj_e; obj_e = obj_e->next) {
+		rc = op(&ctxt, obj_e);
+		if (rc)
+			break;
+		count++;
+	}
+	obj_op_done(&ctxt);
+	if (applied)
+		*applied = count;
+	return rc;
+}
+
+bool_t obj_create_1_svc(dsos_obj_array obj_array, dsos_obj_create_res *res, struct svc_req *req)
+{
+	if (!authenticate_request(req, __func__))
+		return FALSE;
+	memset(res, 0, sizeof(*res));
+	res->error = obj_list_apply(obj_array, NULL, __obj_create);
+	if (res->error)
+		res->dsos_obj_create_res_u.error_msg = strdup("Object create failed");
+	else
+		res->dsos_obj_create_res_u.obj_id = 0;
+	return TRUE;
+}
+
+bool_t obj_delete_1_svc(dsos_obj_array obj_array, int *res, struct svc_req *req)
+{
+	if (!authenticate_request(req, __func__))
+		return FALSE;
+	*res = obj_list_apply(obj_array, NULL, __obj_delete);
+	return TRUE;
+}
+
+bool_t obj_update_1_svc(dsos_obj_array obj_array, int *res, struct svc_req *req)
+{
+	if (!authenticate_request(req, __func__))
+		return FALSE;
+	*res = obj_list_apply(obj_array, NULL, __obj_update);
 	return TRUE;
 }
 
@@ -1571,8 +1665,12 @@ bool_t iter_create_1_svc(dsos_container_id cont_id, dsos_schema_id schema_id, ds
 	diter->iter = iter;
 	diter->count = DSOS_ITER_OBJ_COUNT;
 	diter->handle = get_next_handle();
+	diter->ref_count = 1;	/* iter_tree reference */
+	pthread_mutex_init(&diter->lock, NULL);
 	ods_rbn_init(&diter->rbn, &diter->handle);
+	pthread_mutex_lock(&client->iter_tree_lock);
 	ods_rbt_ins(&client->iter_tree, &diter->rbn);
+	pthread_mutex_unlock(&client->iter_tree_lock);
 	res->error = 0;
 	res->dsos_iter_res_u.iter_id = diter->handle;
 	goto out_2;
@@ -1607,9 +1705,12 @@ bool_t iter_delete_1_svc(dsos_container_id cont, dsos_iter_id iter_id, int *res,
 	}
 
 	pthread_mutex_lock(&client->iter_tree_lock);
-	ods_rbt_del(&client->iter_tree, &diter->rbn);
+	if (ods_rbt_find(&client->iter_tree, &diter->handle) == &diter->rbn) {
+		ods_rbt_del(&client->iter_tree, &diter->rbn);
+		put_iter(diter);	/* the iter_tree reference */
+	}
 	pthread_mutex_unlock(&client->iter_tree_lock);
-	put_iter(diter);
+	put_iter(diter);	/* our reference */
 	*res = 0;
 out_1:
 	put_client(client);
@@ -1693,12 +1794,15 @@ bool_t iter_begin_1_svc(dsos_container_id cont, dsos_iter_id iter_id, dsos_obj_a
 
 	clock_gettime(CLOCK_REALTIME, &client->acc_time);
 
+	pthread_mutex_lock(&diter->lock);
 	rc = sos_iter_begin(diter->iter);
 	if (!rc) {
 		rc = __make_obj_array(client, res, diter);
 	} else {
 		res->error = rc;
 	}
+	pthread_mutex_unlock(&diter->lock);
+	put_iter(diter);
 out_1:
 	put_client(client);
 out_0:
@@ -1727,12 +1831,15 @@ bool_t iter_end_1_svc(dsos_container_id cont, dsos_iter_id iter_id, dsos_obj_arr
 
 	clock_gettime(CLOCK_REALTIME, &client->acc_time);
 
+	pthread_mutex_lock(&diter->lock);
 	rc = sos_iter_end(diter->iter);
 	if (!rc) {
 		rc = __make_obj_array(client, res, diter);
 	} else {
 		res->error = rc;
 	}
+	pthread_mutex_unlock(&diter->lock);
+	put_iter(diter);
 out_1:
 	put_client(client);
 out_0:
@@ -1761,12 +1868,15 @@ bool_t iter_next_1_svc(dsos_container_id cont, dsos_iter_id iter_id, dsos_obj_ar
 
 	clock_gettime(CLOCK_REALTIME, &client->acc_time);
 
+	pthread_mutex_lock(&diter->lock);
 	rc = sos_iter_next(diter->iter);
 	if (!rc) {
 		rc = __make_obj_array(client, res, diter);
 	} else {
 		res->error = rc;
 	}
+	pthread_mutex_unlock(&diter->lock);
+	put_iter(diter);
 out_1:
 	put_client(client);
 out_0:
@@ -1777,6 +1887,9 @@ bool_t iter_prev_1_svc(dsos_container_id cont, dsos_iter_id iter, dsos_obj_array
 {
 	if (!authenticate_request(req, __func__))
 		return FALSE;
+	/* Not implemented; don't encode an uninitialized result */
+	memset(res, 0, sizeof(*res));
+	res->error = ENOSYS;
 	return TRUE;
 }
 
@@ -1809,15 +1922,19 @@ static bool_t __iter_find(dsos_container_id cont, dsos_iter_id iter_id,
 	key = sos_key_new(bytes.dsos_bytes_len);
 	if (!key) {
 		res->error = DSOS_ERR_MEMORY;
+		put_iter(diter);
 		goto out_1;
 	}
 	sos_key_set(key, bytes.dsos_bytes_val, bytes.dsos_bytes_len);
 
+	pthread_mutex_lock(&diter->lock);
 	rc = iter_fn(diter->iter, key);
 	if (!rc) {
 		rc = __make_obj_array(client, res, diter);
 	}
 	res->error = rc;
+	pthread_mutex_unlock(&diter->lock);
+	put_iter(diter);
 
 	free(key);
 out_1:
@@ -1861,9 +1978,12 @@ bool_t iter_stats_1_svc(dsos_container_id cont, dsos_iter_id iter_id, dsos_iter_
 
 	clock_gettime(CLOCK_REALTIME, &client->acc_time);
 
+	pthread_mutex_lock(&diter->lock);
 	res->dsos_iter_stats_res_u.stats.cardinality = sos_iter_card(diter->iter);
 	res->dsos_iter_stats_res_u.stats.duplicates = sos_iter_dups(diter->iter);
 	res->dsos_iter_stats_res_u.stats.size_bytes = sos_iter_size(diter->iter);
+	pthread_mutex_unlock(&diter->lock);
+	put_iter(diter);
  out_1:
 	put_client(client);
  out_0:
@@ -1892,8 +2012,12 @@ bool_t query_create_1_svc(dsos_container_id cont_id, dsos_query_options opts, ds
 	query->state = DSOSQ_STATE_INIT;
 	query->cont_id = cont_id;
 	query->handle = get_next_handle();
+	query->ref_count = 1;	/* query_tree reference */
+	pthread_mutex_init(&query->lock, NULL);
 	ods_rbn_init(&query->rbn, &query->handle);
+	pthread_mutex_lock(&client->query_tree_lock);
 	ods_rbt_ins(&client->query_tree, &query->rbn);
+	pthread_mutex_unlock(&client->query_tree_lock);
 	res->error = 0;
 	res->dsos_query_create_res_u.query_id = query->handle;
 
@@ -1927,8 +2051,9 @@ bool_t query_select_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 		res->error = DSOS_ERR_QUERY_ID;
 		sprintf(err_msg, "Invalid query id %ld\n", query_id);
 		res->dsos_query_select_res_u.error_msg = strdup(err_msg);
-		goto out_0;
+		goto out_1;
 	}
+	pthread_mutex_lock(&query->lock);
 	if (query->ast)
 		ast_destroy(query->ast);
 	query->ast = ast_create(client->sos, query->handle);
@@ -1936,7 +2061,7 @@ bool_t query_select_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 		res->error = DSOS_ERR_MEMORY;
 		sprintf(err_msg, "Error allocating AST for query id %ld\n", query_id);
 		res->dsos_query_select_res_u.error_msg = strdup(err_msg);
-		goto out_0;
+		goto out_2;
 	}
 
 	rc = ast_parse(query->ast, query_str);
@@ -1956,7 +2081,11 @@ bool_t query_select_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 	}
 	if (0 == res->error)
 		query->state = DSOSQ_STATE_BEGIN;
+out_2:
+	pthread_mutex_unlock(&query->lock);
 	put_query(query);
+out_1:
+	put_client(client);
 out_0:
 	return TRUE;
 }
@@ -2014,10 +2143,8 @@ static int __make_query_obj_array(struct dsos_session *client, struct ast *ast,
 		sos_part_t part = sos_obj_part(obj);
 		uuid_t uuid;
 		sos_part_uuid(part, uuid);
-		struct ods_rbn *rbn = ods_rbt_find(&client->part_uuid_tree, uuid);
-		if (rbn) {
-			dpart = container_of(rbn, struct dsos_part, uuid_rbn);
-		} else {
+		dpart = find_part(client, part_uuid_tree, uuid, uuid_rbn);
+		if (!dpart) {
 			dpart = cache_part(client, part);
 			if (!dpart)
 				goto out;
@@ -2188,40 +2315,27 @@ struct ast_term *query_find_term(struct dsos_query *query, sos_attr_t filt_attr)
 	return ast_find_term(query->ast->where, sos_attr_name(filt_attr));
 }
 
-bool_t query_next_1_svc(dsos_container_id cont_id, dsos_query_id query_id, dsos_query_next_res *res, struct svc_req *rqst)
+/*
+ * Build the next batch of query results into res. The caller must
+ * hold query->lock.
+ */
+static void query_next_build(struct dsos_session *client,
+			     struct dsos_query *query,
+			     dsos_query_next_res *res)
 {
-	if (!authenticate_request(rqst, __func__))
-		return FALSE;
-	struct dsos_session *client;
-	struct dsos_query *query;
 	int rc;
 	char err_msg[256];
 	SOS_KEY(key);
 
-	client = get_client(cont_id);
-	if (!client) {
-		sprintf(err_msg, "Invalid container id %ld", cont_id);
-		res->error = DSOS_ERR_CLIENT;
-		res->dsos_query_next_res_u.error_msg = strdup(err_msg);
-		goto out_0;
-	}
-	clock_gettime(CLOCK_REALTIME, &client->acc_time);
-	query = get_query(client, query_id);
-	if (!query) {
-		sprintf(err_msg, "Invalid query id %ld", query_id);
-		res->error = DSOS_ERR_QUERY_ID;
-		res->dsos_query_next_res_u.error_msg = strdup(err_msg);
-		goto out_0;
-	}
-
+	memset(res, 0, sizeof(*res));
 	switch (query->state) {
 	case DSOSQ_STATE_INIT:
 		sprintf(err_msg,
 			"There is no valid 'select' pending on query %ld",
-			query_id);
+			query->handle);
 		res->error = DSOS_ERR_QUERY_BAD_SELECT;
 		res->dsos_query_next_res_u.error_msg = strdup(err_msg);
-		break;
+		return;
 	case DSOSQ_STATE_BEGIN:
 		rc = ast_start_key(query->ast, key);
 		if (rc == ESRCH) {
@@ -2241,7 +2355,7 @@ bool_t query_next_1_svc(dsos_container_id cont_id, dsos_query_id query_id, dsos_
 			query->state = DSOSQ_STATE_NEXT;
 		else
 			goto empty;
-		break;
+		return;
 	case DSOSQ_STATE_NEXT:
 		if (query->ast->result_limit
 		    && query->ast->result_count >= query->ast->result_limit)
@@ -2257,31 +2371,52 @@ bool_t query_next_1_svc(dsos_container_id cont_id, dsos_query_id query_id, dsos_
 			rc = __make_query_obj_array(client, query->ast, res);
 		if (rc)
 			goto empty;
-		break;
+		return;
 	case DSOSQ_STATE_EMPTY:
 		goto empty;
 	}
-	put_query(query);
-out_0:
-	return TRUE;
+	return;
 empty:
-	sprintf(err_msg, "No more data for query %ld.", query_id);
+	/* A builder may have allocated an (empty) array before failing */
+	free(res->dsos_query_next_res_u.result.obj_array.obj_array_val);
+	memset(res, 0, sizeof(*res));
+	query->state = DSOSQ_STATE_EMPTY;
+	sprintf(err_msg, "No more data for query %ld.", query->handle);
 	res->error = DSOS_ERR_QUERY_EMPTY;
 	res->dsos_query_next_res_u.error_msg = strdup(err_msg);
-	put_query(query);
-	return TRUE;
 }
 
-static void query_destroy(struct dsos_session *client, struct dsos_query *query)
+bool_t query_next_1_svc(dsos_container_id cont_id, dsos_query_id query_id, dsos_query_next_res *res, struct svc_req *rqst)
 {
+	if (!authenticate_request(rqst, __func__))
+		return FALSE;
+	struct dsos_session *client;
+	struct dsos_query *query;
+	char err_msg[256];
 
-	pthread_mutex_lock(&client->query_tree_lock);
-	ods_rbt_del(&client->query_tree, &query->rbn);
-	pthread_mutex_unlock(&client->query_tree_lock);
-
-	if (query->ast)
-		ast_destroy(query->ast);
-	free(query);
+	client = get_client(cont_id);
+	if (!client) {
+		sprintf(err_msg, "Invalid container id %ld", cont_id);
+		res->error = DSOS_ERR_CLIENT;
+		res->dsos_query_next_res_u.error_msg = strdup(err_msg);
+		goto out_0;
+	}
+	clock_gettime(CLOCK_REALTIME, &client->acc_time);
+	query = get_query(client, query_id);
+	if (!query) {
+		sprintf(err_msg, "Invalid query id %ld", query_id);
+		res->error = DSOS_ERR_QUERY_ID;
+		res->dsos_query_next_res_u.error_msg = strdup(err_msg);
+		goto out_1;
+	}
+	pthread_mutex_lock(&query->lock);
+	query_next_build(client, query, res);
+	pthread_mutex_unlock(&query->lock);
+	put_query(query);
+out_1:
+	put_client(client);
+out_0:
+	return TRUE;
 }
 
 bool_t query_destroy_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
@@ -2289,7 +2424,6 @@ bool_t query_destroy_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 {
 	struct dsos_session *client;
 	struct dsos_query *query;
-	int rc;
 	char err_msg[256];
 
 	memset(res, 0, sizeof(*res));
@@ -2308,10 +2442,20 @@ bool_t query_destroy_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 		sprintf(err_msg, "Invalid query id %ld", query_id);
 		res->error = DSOS_ERR_QUERY_ID;
 		res->dsos_query_destroy_res_u.error_msg = strdup(err_msg);
-		goto out_0;
+		goto out_1;
 	}
 
-	query_destroy(client, query);
+	/* Drop the query_tree reference; the query is freed when the
+	 * last request using it releases it. */
+	pthread_mutex_lock(&client->query_tree_lock);
+	if (ods_rbt_find(&client->query_tree, &query->handle) == &query->rbn) {
+		ods_rbt_del(&client->query_tree, &query->rbn);
+		put_query(query);
+	}
+	pthread_mutex_unlock(&client->query_tree_lock);
+	put_query(query);
+ out_1:
+	put_client(client);
  out_0:
 	return TRUE;
 }
