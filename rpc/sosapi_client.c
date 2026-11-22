@@ -342,11 +342,48 @@ struct dsos_req_s;
  * isn't at eof has at least one object buffered, so when count
  * reaches zero the consumer waits for the outstanding refill.
  */
+/* A batch of objects received from one server, consumed in order */
+struct dsos_batch_s {
+	TAILQ_ENTRY(dsos_batch_s) link;
+	u_int count;			/* entries in the batch */
+	u_int next;			/* next entry to emit */
+	dsos_obj_entry *entries;	/* owned, taken from the XDR result */
+};
+TAILQ_HEAD(dsos_batch_q, dsos_batch_s);
+
 struct dsos_fetch_s {
 	int count;
 	int eof;
 	int last_batch;
 	struct dsos_req_s *inflight;
+	struct dsos_batch_q batches;	/* received, not yet emitted */
+};
+
+/*
+ * k-way merge of the per-server batch queues
+ *
+ * Every server returns its objects in key order, so the merge keeps
+ * a binary heap of the servers that have objects buffered, keyed by
+ * each server's next entry. Emitting an object pops the top server,
+ * builds the sos_obj_t for just that entry and re-sifts: O(log N) per
+ * object for N servers, with no per-object tree node and no object
+ * built until it is returned. When the key is a fixed-size,
+ * non-join attribute, entries are compared on their raw bytes;
+ * otherwise each comparison builds the objects (as slow as the old
+ * RB tree, but correct). A batch that arrives out of order (for
+ * example from a group-by query) is sorted when it arrives.
+ */
+struct dsos_merge_s {
+	int n;				/* servers */
+	int desc;			/* emit largest first */
+	int zero_ref;			/* query results: no object reference */
+	sos_schema_t schema;
+	sos_attr_t key_attr;
+	long key_off;			/* key offset in the object data, -1 if none */
+	struct dsos_fetch_s *fetch;	/* n entries */
+	int *heap;			/* server ids */
+	int heap_len;
+	int started;			/* heap built since the last reset */
 };
 
 /* This structure maintains a reference to an object in a tree sorted
@@ -375,9 +412,8 @@ struct dsos_iter_s {
 	dsos_schema_t schema;		/* The schema for objects on this iterator */
 	sos_attr_t key_attr;		/* The attribute that is the key */
 	dsos_iter_id *handles;		/* Server specific handle */
-	struct dsos_fetch_s *fetch;	/* Per server streaming state */
-	pthread_mutex_t obj_tree_lock;
-	struct ods_rbt obj_tree;	/* RBT of objects indexed by key_attr */
+	struct dsos_fetch_s *fetch;	/* == merge.fetch */
+	struct dsos_merge_s merge;
 };
 
 struct dsos_query_s {
@@ -390,12 +426,11 @@ struct dsos_query_s {
 	dsos_container_t cont;		/* The container */
 	int conn;			/* Connection index used for this query */
 	dsos_query_id *handles;		/* Server specific handle */
-	struct dsos_fetch_s *fetch;	/* Per server streaming state */
+	struct dsos_fetch_s *fetch;	/* == merge.fetch */
 	sos_schema_t schema;		/* The schema for objects on this iterator */
 	sos_attr_t key_attr;		/* The attribute that is the key */
 	u_int batch;			/* Objects per QUERY_NEXT2 (0 = server default) */
-	pthread_mutex_t obj_tree_lock;
-	struct ods_rbt obj_tree;	/* RBT of objects indexed by key_attr */
+	struct dsos_merge_s merge;
 	char err_msg[256];
 
 };
@@ -822,13 +857,242 @@ static void fetch_wait(struct dsos_fetch_s *f)
 	(void)req_wait(req, &res);
 }
 
-/* Wait for every outstanding refill and forget the streaming state */
-static void fetch_reset(struct dsos_fetch_s *fetch, int count)
+static sos_obj_t sos_obj_from_entry(int client_id, sos_schema_t schema, dsos_obj_entry *obj_e);
+
+static void free_batch(struct dsos_batch_s *b)
+{
+	u_int i;
+	for (i = 0; i < b->count; i++)
+		free(b->entries[i].value.dsos_obj_value_val);
+	free(b->entries);
+	free(b);
+}
+
+static int merge_init(struct dsos_merge_s *m, int n)
 {
 	int i;
-	for (i = 0; i < count; i++)
-		fetch_wait(&fetch[i]);
-	memset(fetch, 0, count * sizeof(*fetch));
+	memset(m, 0, sizeof(*m));
+	m->n = n;
+	m->key_off = -1;
+	m->fetch = calloc(n, sizeof(*m->fetch));
+	m->heap = calloc(n, sizeof(*m->heap));
+	if (!m->fetch || !m->heap) {
+		free(m->fetch);
+		free(m->heap);
+		return ENOMEM;
+	}
+	for (i = 0; i < n; i++)
+		TAILQ_INIT(&m->fetch[i].batches);
+	return 0;
+}
+
+/* Set the schema and key of the objects being merged */
+static void merge_set_key(struct dsos_merge_s *m, sos_schema_t schema,
+			  sos_attr_t key_attr, int zero_ref)
+{
+	sos_obj_t tmp;
+	m->schema = schema;
+	m->key_attr = key_attr;
+	m->zero_ref = zero_ref;
+	m->key_off = -1;
+	if (!schema || !key_attr || sos_attr_is_array(key_attr)
+	    || sos_attr_type(key_attr) == SOS_TYPE_JOIN)
+		return;
+	/* The key's offset in the data the server sends (sos_obj_ptr) */
+	tmp = sos_obj_malloc(schema);
+	if (!tmp)
+		return;
+	m->key_off = (char *)sos_obj_attr_data(tmp, key_attr, NULL)
+		- (char *)sos_obj_ptr(tmp);
+	sos_obj_put(tmp);
+}
+
+/* Wait for every outstanding refill and drop everything buffered */
+static void merge_reset(struct dsos_merge_s *m)
+{
+	struct dsos_batch_s *b;
+	int i;
+	for (i = 0; i < m->n; i++)
+		fetch_wait(&m->fetch[i]);
+	for (i = 0; i < m->n; i++) {
+		while ((b = TAILQ_FIRST(&m->fetch[i].batches))) {
+			TAILQ_REMOVE(&m->fetch[i].batches, b, link);
+			free_batch(b);
+		}
+		memset(&m->fetch[i], 0, sizeof(m->fetch[i]));
+		TAILQ_INIT(&m->fetch[i].batches);
+	}
+	m->heap_len = 0;
+	m->started = 0;
+}
+
+static void merge_free(struct dsos_merge_s *m)
+{
+	if (!m->fetch)
+		return;
+	merge_reset(m);
+	free(m->fetch);
+	free(m->heap);
+	m->fetch = NULL;
+	m->heap = NULL;
+}
+
+/* Compare two entries by key, in emit order (negative: a first) */
+static int merge_entry_cmp(struct dsos_merge_s *m, dsos_obj_entry *a, dsos_obj_entry *b)
+{
+	int rc;
+	if (m->key_off >= 0
+	    && a->value.dsos_obj_value_len >= m->key_off + sos_attr_size(m->key_attr)
+	    && b->value.dsos_obj_value_len >= m->key_off + sos_attr_size(m->key_attr)) {
+		struct sos_value_s va, vb;
+		memset(&va, 0, sizeof(va));
+		memset(&vb, 0, sizeof(vb));
+		va.type = vb.type = sos_attr_type(m->key_attr);
+		va.attr = vb.attr = m->key_attr;
+		va.data = (sos_value_data_t)(a->value.dsos_obj_value_val + m->key_off);
+		vb.data = (sos_value_data_t)(b->value.dsos_obj_value_val + m->key_off);
+		rc = sos_value_cmp(&va, &vb);
+	} else {
+		struct sos_value_s va_, vb_;
+		sos_obj_t oa = sos_obj_new_from_data(m->schema, a->value.dsos_obj_value_val,
+						     a->value.dsos_obj_value_len);
+		sos_obj_t ob = sos_obj_new_from_data(m->schema, b->value.dsos_obj_value_val,
+						     b->value.dsos_obj_value_len);
+		sos_value_t va = sos_value_init(&va_, oa, m->key_attr);
+		sos_value_t vb = sos_value_init(&vb_, ob, m->key_attr);
+		rc = (va && vb) ? sos_value_cmp(va, vb) : 0;
+		sos_value_put(va);
+		sos_value_put(vb);
+		sos_obj_put(oa);
+		sos_obj_put(ob);
+	}
+	return m->desc ? -rc : rc;
+}
+
+static __thread struct dsos_merge_s *sort_merge;
+static int merge_qsort_cmp(const void *a, const void *b)
+{
+	return merge_entry_cmp(sort_merge, (dsos_obj_entry *)a, (dsos_obj_entry *)b);
+}
+
+/*
+ * Queue a batch received from server cid. Takes ownership of
+ * entries. Called from completion functions, on the consumer thread.
+ */
+static void merge_add(struct dsos_merge_s *m, int cid,
+		      dsos_obj_entry *entries, u_int count)
+{
+	struct dsos_batch_s *b;
+	u_int i;
+
+	if (!count) {
+		free(entries);
+		return;
+	}
+	for (i = 1; i < count; i++)
+		if (merge_entry_cmp(m, &entries[i - 1], &entries[i]) > 0)
+			break;
+	if (i < count) {
+		sort_merge = m;
+		qsort(entries, count, sizeof(*entries), merge_qsort_cmp);
+	}
+	b = malloc(sizeof(*b));
+	if (!b) {
+		for (i = 0; i < count; i++)
+			free(entries[i].value.dsos_obj_value_val);
+		free(entries);
+		m->fetch[cid].eof = 1;
+		return;
+	}
+	b->count = count;
+	b->next = 0;
+	b->entries = entries;
+	TAILQ_INSERT_TAIL(&m->fetch[cid].batches, b, link);
+	m->fetch[cid].count += count;
+}
+
+static dsos_obj_entry *merge_head(struct dsos_merge_s *m, int cid)
+{
+	struct dsos_batch_s *b = TAILQ_FIRST(&m->fetch[cid].batches);
+	return &b->entries[b->next];
+}
+
+static int merge_heap_cmp(struct dsos_merge_s *m, int i, int j)
+{
+	return merge_entry_cmp(m, merge_head(m, m->heap[i]), merge_head(m, m->heap[j]));
+}
+
+static void merge_swap(struct dsos_merge_s *m, int i, int j)
+{
+	int t = m->heap[i];
+	m->heap[i] = m->heap[j];
+	m->heap[j] = t;
+}
+
+static void merge_sift_down(struct dsos_merge_s *m, int i)
+{
+	for (;;) {
+		int l = 2 * i + 1, r = l + 1, top = i;
+		if (l < m->heap_len && merge_heap_cmp(m, l, top) < 0)
+			top = l;
+		if (r < m->heap_len && merge_heap_cmp(m, r, top) < 0)
+			top = r;
+		if (top == i)
+			return;
+		merge_swap(m, i, top);
+		i = top;
+	}
+}
+
+static void merge_push(struct dsos_merge_s *m, int cid)
+{
+	int i = m->heap_len++;
+	m->heap[i] = cid;
+	while (i > 0 && merge_heap_cmp(m, i, (i - 1) / 2) < 0) {
+		merge_swap(m, i, (i - 1) / 2);
+		i = (i - 1) / 2;
+	}
+}
+
+/*
+ * Return the next object in key order, or NULL when every server is
+ * done. refill(ctx, cid) is called after an object from cid has been
+ * consumed; it returns with cid either holding at least one object or
+ * at eof, which is what makes taking the heap top safe.
+ */
+static sos_obj_t merge_next(struct dsos_merge_s *m,
+			    void (*refill)(void *, int), void *ctx)
+{
+	struct dsos_batch_s *b;
+	dsos_obj_entry *e;
+	sos_obj_t obj;
+	int cid;
+
+	if (!m->started) {
+		m->heap_len = 0;
+		for (cid = 0; cid < m->n; cid++)
+			if (m->fetch[cid].count)
+				merge_push(m, cid);
+		m->started = 1;
+	}
+	if (!m->heap_len)
+		return NULL;
+	cid = m->heap[0];
+	b = TAILQ_FIRST(&m->fetch[cid].batches);
+	e = &b->entries[b->next];
+	obj = sos_obj_from_entry(cid, m->schema, e);
+	if (m->zero_ref)
+		sos_obj_ref_ptr(obj)->dsos_ref.obj_ref = 0;
+	if (++b->next == b->count) {
+		TAILQ_REMOVE(&m->fetch[cid].batches, b, link);
+		free_batch(b);
+	}
+	m->fetch[cid].count -= 1;
+	refill(ctx, cid);
+	if (!m->fetch[cid].count)
+		m->heap[0] = m->heap[--m->heap_len];
+	merge_sift_down(m, 0);
+	return obj;
 }
 
 static sos_obj_t sos_obj_from_entry(int client_id, sos_schema_t schema, dsos_obj_entry *obj_e)
@@ -2920,7 +3184,7 @@ void dsos_iter_delete(dsos_iter_t iter)
 		}
 		pthread_mutex_unlock(&client->rpc_lock);
 	}
-	free(iter->fetch);
+	merge_free(&iter->merge);
 	free(iter->handles);
 	free(iter);
 }
@@ -2955,13 +3219,12 @@ dsos_iter_t dsos_iter_create(dsos_container_t cont, dsos_schema_t schema,
 		errno = ENOMEM;
 		goto err_0;
 	}
-	iter->fetch = calloc(cont->handle_count, sizeof(*iter->fetch));
-	if (!iter->fetch) {
+	if (merge_init(&iter->merge, cont->handle_count)) {
 		errno = ENOMEM;
 		goto err_1;
 	}
-	pthread_mutex_init(&iter->obj_tree_lock, NULL);
-	ods_rbt_init(&iter->obj_tree, key_comparator, NULL);
+	iter->fetch = iter->merge.fetch;
+	merge_set_key(&iter->merge, schema->schema, key_attr, 0);
 	for (i = 0; i < cont->handle_count; i++) {
 		dsos_client_t client = &cont->sess->clients[i];
 		memset(&iter_res, 0, sizeof(iter_res));
@@ -2992,7 +3255,7 @@ err_2:
 					&res, client->client);
 		pthread_mutex_unlock(&client->rpc_lock);
 	}
-	free(iter->fetch);
+	merge_free(&iter->merge);
 err_1:
 	free(iter->handles);
 err_0:
@@ -3046,13 +3309,12 @@ static void reset_obj_tree(struct ods_rbt *obj_tree)
  */
 static inline void reset_iter_obj_tree(dsos_iter_t iter)
 {
-	fetch_reset(iter->fetch, iter->cont->handle_count);
-	reset_obj_tree(&iter->obj_tree);
+	merge_reset(&iter->merge);
 }
 
 /*
- * Completion for REQ_ITER_OBJ: add the server's objects to the
- * iterator's object tree and update the server's streaming state.
+ * Completion for REQ_ITER_OBJ: queue the server's batch for the merge
+ * and update the server's streaming state.
  * Runs on the thread that waits for the request.
  * res->res[client_id] is ENOENT if the server returned no objects,
  * which marks the server as finished.
@@ -3064,10 +3326,9 @@ static int iter_obj_complete_fn(dsos_client_t client,
 	struct iter_obj_rqst_s *r = &request->iter_obj;
 	dsos_iter_t iter = r->iter;
 	int client_id = client->client_id;
-	dsos_obj_entry *obj_e;
-	sos_obj_t obj;
+	dsos_obj_entry *entries;
 	int err = 0;
-	u_int count, entry_count;
+	u_int entry_count;
 
 	if (request->rpc_err) {
 		err = RPC_ERROR(request->rpc_err);
@@ -3082,14 +3343,11 @@ static int iter_obj_complete_fn(dsos_client_t client,
 		err = ENOENT;
 		goto out;
 	}
-	pthread_mutex_lock(&iter->obj_tree_lock);
-	for (count = 0; count < entry_count; count++) {
-		obj_e = &r->res.dsos_obj_array_res_u.obj_array.obj_array_val[count];
-		obj = sos_obj_from_entry(client_id, iter->schema->schema, obj_e);
-		cache_sos_object(&iter->obj_tree, obj, iter->key_attr);
-	}
-	pthread_mutex_unlock(&iter->obj_tree_lock);
-	iter->fetch[client_id].count += entry_count;
+	/* Take the array; xdr_free below then frees nothing of it */
+	entries = r->res.dsos_obj_array_res_u.obj_array.obj_array_val;
+	r->res.dsos_obj_array_res_u.obj_array.obj_array_val = NULL;
+	r->res.dsos_obj_array_res_u.obj_array.obj_array_len = 0;
+	merge_add(&iter->merge, client_id, entries, entry_count);
 	iter->fetch[client_id].last_batch = entry_count;
 out:
 	if (err)
@@ -3149,94 +3407,73 @@ static void iter_obj_refill(dsos_iter_t iter, int client_id)
 		f->eof = 1;
 }
 
-static sos_obj_t iter_obj(dsos_iter_t iter, struct ods_rbn *rbn)
+static void iter_refill_cb(void *ctx, int client_id)
 {
-	sos_obj_t obj;
-	dsos_tree_ref_t tree_ref;
-	sos_obj_ref_t *obj_ref;
-	int client_id;
-	int rc;
-
-	if (!rbn)
-		return NULL;
-
-	tree_ref = container_of(rbn, struct dsos_tree_ref_s, rbn);
-	obj = tree_ref->obj;
-	ods_rbt_del(&iter->obj_tree, rbn);
-	sos_value_put(&tree_ref->key_value);
-
-	/*
-	 * If all objects from a given client have been consumed,
-	 * replenish the tree with more objects from that client.
-	 */
-	obj_ref = sos_obj_ref_ptr(obj);
-	client_id = obj_ref->dsos_ref.client_id;
-	iter->fetch[client_id].count -= 1;
-	iter_obj_refill(iter, client_id);
-	free(tree_ref);
-	return obj;
+	iter_obj_refill(ctx, client_id);
 }
 
-static sos_obj_t iter_obj_min(dsos_iter_t iter)
+static sos_obj_t iter_obj_next(dsos_iter_t iter)
 {
-	struct ods_rbn *rbn = ods_rbt_min(&iter->obj_tree);
-	return iter_obj(iter, rbn);
-}
-
-static sos_obj_t iter_obj_max(dsos_iter_t iter)
-{
-	struct ods_rbn *rbn = ods_rbt_max(&iter->obj_tree);
-	return iter_obj(iter, rbn);
+	return merge_next(&iter->merge, iter_refill_cb, iter);
 }
 
 sos_obj_t dsos_iter_begin(dsos_iter_t iter)
 {
 	int client_id;
 	reset_iter_obj_tree(iter);
+	iter->merge.desc = 0;
 	iter->action = DSOS_ITER_BEGIN;
 	(void)iter_obj_fetch(iter, -1, iter->action, NULL);
 	iter->action = DSOS_ITER_NEXT;
-	return iter_obj_min(iter);
+	return iter_obj_next(iter);
 }
 
 sos_obj_t dsos_iter_end(dsos_iter_t iter)
 {
 	int client_id;
 	reset_iter_obj_tree(iter);
+	iter->merge.desc = 1;
 	iter->action = DSOS_ITER_END;
 	(void)iter_obj_fetch(iter, -1, iter->action, NULL);
 	iter->action = DSOS_ITER_PREV;
-	return iter_obj_max(iter);
+	return iter_obj_next(iter);
 }
 
 sos_obj_t dsos_iter_next(dsos_iter_t iter)
 {
-	return iter_obj_min(iter);
+	return iter_obj_next(iter);
 }
 
+/*
+ * The merge emits in the direction set by the last positioning call
+ * (descending after dsos_iter_end(), ascending otherwise), so next and
+ * prev both return the following object in that direction.
+ */
 sos_obj_t dsos_iter_prev(dsos_iter_t iter)
 {
-	return iter_obj_max(iter);
+	return iter_obj_next(iter);
 }
 
 sos_obj_t dsos_iter_find_le(dsos_iter_t iter, sos_key_t key)
 {
 	int client_id;
 	reset_iter_obj_tree(iter);
+	iter->merge.desc = 0;
 	iter->action = DSOS_ITER_GLB;
 	(void)iter_obj_fetch(iter, -1, iter->action, key);
 	iter->action = DSOS_ITER_NEXT;
-	return iter_obj_min(iter);
+	return iter_obj_next(iter);
 }
 
 sos_obj_t dsos_iter_find_ge(dsos_iter_t iter, sos_key_t key)
 {
 	int client_id;
 	reset_iter_obj_tree(iter);
+	iter->merge.desc = 0;
 	iter->action = DSOS_ITER_LUB;
 	(void)iter_obj_fetch(iter, -1, iter->action, key);
 	iter->action = DSOS_ITER_NEXT;
-	return iter_obj_min(iter);
+	return iter_obj_next(iter);
 }
 
 sos_obj_t dsos_iter_find_glb(dsos_iter_t iter, sos_key_t key)
@@ -3253,10 +3490,11 @@ sos_obj_t dsos_iter_find(dsos_iter_t iter, sos_key_t key)
 {
 	int client_id;
 	reset_iter_obj_tree(iter);
+	iter->merge.desc = 0;
 	iter->action = DSOS_ITER_FIND;
 	(void)iter_obj_fetch(iter, -1, iter->action, key);
 	iter->action = DSOS_ITER_NEXT;
-	return iter_obj_min(iter);
+	return iter_obj_next(iter);
 }
 
 dsos_iter_stats_t dsos_iter_stats(dsos_iter_t iter)
@@ -3368,14 +3606,12 @@ dsos_query_t dsos_query_create(dsos_container_t cont)
 		errno = ENOMEM;
 		goto err_0;
 	}
-	query->fetch = calloc(cont->handle_count, sizeof(*query->fetch));
-	if (!query->fetch) {
+	if (merge_init(&query->merge, cont->handle_count)) {
 		errno = ENOMEM;
 		goto err_1;
 	}
+	query->fetch = query->merge.fetch;
 	query->batch = dsos_query_batch();
-	pthread_mutex_init(&query->obj_tree_lock, NULL);
-	ods_rbt_init(&query->obj_tree, key_comparator, NULL);
 
 	int rc = submit_wait(cont->sess, -1, query_create_complete_fn, &res,
 			 REQ_QUERY_CREATE, query);
@@ -3386,7 +3622,7 @@ dsos_query_t dsos_query_create(dsos_container_t cont)
 		goto err_2;
 	return query;
 err_2:
-	free(query->fetch);
+	merge_free(&query->merge);
 err_1:
 	free(query->handles);
 err_0:
@@ -3394,13 +3630,6 @@ err_0:
 	return NULL;
 }
 
-/*
- * Remove all objects from the query's object tree
- */
-static void reset_query_obj_tree(dsos_query_t query)
-{
-	reset_obj_tree(&query->obj_tree);
-}
 
 
 static int
@@ -3430,13 +3659,12 @@ void dsos_query_destroy(dsos_query_t query)
 	dsos_res_t res;
 	int rc;
 
-	fetch_reset(query->fetch, query->cont->handle_count);
+	merge_reset(&query->merge);
 	rc = submit_wait(query->cont->sess, -1, query_destroy_complete_fn, &res,
 			 REQ_QUERY_DESTROY, query);
-	reset_query_obj_tree(query);
+	merge_free(&query->merge);
 	sos_schema_free(query->schema);
 	free(query->handles);
-	free(query->fetch);
 	free(query);
 }
 
@@ -3453,7 +3681,6 @@ query_select_complete_fn(dsos_client_t client,
 	} else {
 		derr = sres->error;
 		if (derr == 0) {
-			reset_query_obj_tree(request->query_select.query);
 			if (request->query_select.query->schema != NULL)
 				sos_schema_free(request->query_select.query->schema);
 			request->query_select.query->schema =
@@ -3483,14 +3710,15 @@ int dsos_query_select(dsos_query_t query, const char *clause)
 	int rc;
 
 	/* A prefetched batch from the previous select must not leak in */
-	fetch_reset(query->fetch, query->cont->handle_count);
-	reset_query_obj_tree(query);
+	merge_reset(&query->merge);
 	rc = submit_wait(query->cont->sess, -1, query_select_complete_fn, &res,
 			 REQ_QUERY_SELECT, query, clause);
 	if (rc)
 		return rc;
-	if (res.any_err == 0)
+	if (res.any_err == 0) {
 		query->state = DSOS_QUERY_SELECT;
+		merge_set_key(&query->merge, query->schema, query->key_attr, 1);
+	}
 	else
 		snprintf(g_last_errmsg, sizeof(g_last_errmsg), query->err_msg);
 	return res.any_err;
@@ -3510,11 +3738,8 @@ query_next_complete_fn(dsos_client_t client,
 	dsos_query_t query = request->query_next.query;
 	struct dsos_fetch_s *f = &query->fetch[client->client_id];
 	dsos_obj_entry *entries;
-	dsos_obj_entry *obj_e;
-	u_int count, entry_count;
+	u_int entry_count;
 	int error, eof;
-	sos_obj_t obj;
-	sos_obj_ref_t *obj_ref;
 
 	if (request->rpc_err) {
 		f->eof = 1;
@@ -3540,22 +3765,15 @@ query_next_complete_fn(dsos_client_t client,
 		f->eof = 1;
 		goto out;
 	}
-	pthread_mutex_lock(&query->obj_tree_lock);
-	for (count = 0; count < entry_count; count++) {
-		obj_e = &entries[count];
-		obj = sos_obj_new_from_data(query->schema,
-					    obj_e->value.dsos_obj_value_val,
-					    obj_e->value.dsos_obj_value_len);
-		obj_ref = sos_obj_ref_ptr(obj);
-		obj_ref->dsos_ref.client_id = client->client_id;
-		obj_ref->dsos_ref.cont_id = obj_e->cont_id;
-		obj_ref->dsos_ref.part_id = obj_e->part_id;
-		obj_ref->dsos_ref.schema_id = obj_e->schema_id;
-		obj_ref->dsos_ref.obj_ref = 0;
-		cache_sos_object(&query->obj_tree, obj, query->key_attr);
+	/* Take the array; xdr_free below then frees nothing of it */
+	if (request->query_next.v2) {
+		request->query_next.res2.dsos_query_next2_res_u.result.obj_array.obj_array_val = NULL;
+		request->query_next.res2.dsos_query_next2_res_u.result.obj_array.obj_array_len = 0;
+	} else {
+		request->query_next.res.dsos_query_next_res_u.result.obj_array.obj_array_val = NULL;
+		request->query_next.res.dsos_query_next_res_u.result.obj_array.obj_array_len = 0;
 	}
-	pthread_mutex_unlock(&query->obj_tree_lock);
-	f->count += entry_count;
+	merge_add(&query->merge, client->client_id, entries, entry_count);
 	f->last_batch = entry_count;
 	if (eof || !entry_count)
 		f->eof = 1;
@@ -3587,40 +3805,15 @@ static void query_obj_refill(dsos_query_t query, int client_id)
 		f->eof = 1;
 }
 
-static sos_obj_t query_obj(dsos_query_t query, struct ods_rbn *rbn)
+static void query_refill_cb(void *ctx, int client_id)
 {
-	sos_obj_t obj;
-	dsos_tree_ref_t tree_ref;
-	sos_obj_ref_t *obj_ref;
-	int client_id;
-
-	if (!rbn) {
-		errno = ENOENT;
-		return NULL;
-	}
-
-	tree_ref = container_of(rbn, struct dsos_tree_ref_s, rbn);
-	obj = tree_ref->obj;
-	ods_rbt_del(&query->obj_tree, rbn);
-	sos_value_put(&tree_ref->key_value);
-	free(tree_ref);
-
-	obj_ref = sos_obj_ref_ptr(obj);
-	client_id = obj_ref->dsos_ref.client_id;
-	query->fetch[client_id].count -= 1;
-	query_obj_refill(query, client_id);
-	return obj;
-}
-
-static sos_obj_t query_obj_min(dsos_query_t query)
-{
-	struct ods_rbn *rbn = ods_rbt_min(&query->obj_tree);
-	return query_obj(query, rbn);
+	query_obj_refill(ctx, client_id);
 }
 
 sos_obj_t dsos_query_next(dsos_query_t query)
 {
 	dsos_res_t res;
+	sos_obj_t obj;
 	int rc;
 	switch (query->state) {
 	case DSOS_QUERY_NEXT:
@@ -3640,7 +3833,10 @@ sos_obj_t dsos_query_next(dsos_query_t query)
 		errno = ENOENT;
 		return NULL;
 	}
-	return query_obj_min(query);
+	obj = merge_next(&query->merge, query_refill_cb, query);
+	if (!obj)
+		errno = ENOENT;
+	return obj;
 }
 
 /**
