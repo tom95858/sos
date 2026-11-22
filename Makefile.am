@@ -1,7 +1,6 @@
 ACLOCAL_AMFLAGS = -I m4
 SUBDIRS = ods sos
-SUBDIRS += rpcgen libtirpc rpc
-SUBDIRS += sos/python
+SUBDIRS += rpc
 
 if ENABLE_PYTHON
 SUBDIRS += sos/python

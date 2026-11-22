@@ -18,12 +18,12 @@ $(BUILT_SOURCES) : sosapi.x
 # dsosd provides its own main in dsosd_main.c, so the service
 # dispatch code (sosapi_svc.c) is generated without one (-m).
 sosapi.h : sosapi.x xdr-files
-	rpcgen -N -M $(srcdir)/sosapi.x
+	$(RPCGEN) -N -M $(srcdir)/sosapi.x
 	rm -f $(srcdir)/sosapi_svc.c
-	rpcgen -N -M -m -o $(srcdir)/sosapi_svc.c $(srcdir)/sosapi.x
+	$(RPCGEN) -N -M -m -o $(srcdir)/sosapi_svc.c $(srcdir)/sosapi.x
 
 AM_CFLAGS = -Wno-unused-variable \
-	-I$(top_srcdir)/libtirpc/tirpc \
+	$(TIRPC_CFLAGS) \
 	-I$(srcdir)/../include \
 	-I$(top_srcdir)/ods/include \
 	-I$(top_srcdir)/sos/include \
@@ -35,7 +35,7 @@ libdsos_la_SOURCES = sosapi_client.c sosapi_server.c sosapi_common.c \
 	ast.c ast.h
 
 libdsos_la_LIBADD = ../ods/src/libods.la ../sos/src/libsos.la \
-	../libtirpc/src/libdsosrpc.la \
+	$(TIRPC_LIBS) \
 	-ldl -lpthread -luuid -lm
 libdsos_la_CFLAGS = $(AM_CFLAGS)
 lib_LTLIBRARIES += libdsos.la
@@ -44,7 +44,7 @@ dsosd_SOURCES = dsosd_main.c sosapi_server.c ../ods/src/ods_rbt.c ast.c \
 	sosapi.h ast.h \
 	../ods/include/ods/ods_rbt.h
 dsosd_CFLAGS = $(AM_CFLAGS)
-dsosd_LDADD = ../sos/src/libsos.la libdsos.la -lpthread -luuid -lm ../libtirpc/src/libdsosrpc.la -ljansson
+dsosd_LDADD = ../sos/src/libsos.la libdsos.la -lpthread -luuid -lm $(TIRPC_LIBS) -ljansson
 bin_PROGRAMS += dsosd
 
 dsosql_SOURCES = dsosql.c dsosql_commands.c \

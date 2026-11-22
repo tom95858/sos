@@ -10,6 +10,9 @@ URL: http://www.ogc.us
 Source0: %{name}-%{version}.tar.gz
 
 BuildRequires: python3-devel
+BuildRequires: libtirpc-devel
+BuildRequires: rpcgen
+Requires: libtirpc
 
 Prefix: @prefix@
 %define _prefix @prefix@
@@ -44,22 +47,16 @@ rm -rf %{buildroot}
 %{_bindir}/sos-schema
 %{_bindir}/dsosql
 %{_bindir}/dsosd
-%{_bindir}/rpcgen
 %{_libdir}/libidx_*
 %{_libdir}/libkey_*
 %{_libdir}/libods.*
 %{_libdir}/libsos.*
 %{_libdir}/libdsos.*
 %{_libdir}/sos-configvars.sh
-%{_libdir}/libtirpc.*
 %{_prefix}/lib*/python*/site-packages/sosdb/
 %{_includedir}/ods/
 %{_includedir}/sos/
 %{_includedir}/dsos.h
-%exclude %{_includedir}/tirpc
-%exclude /etc/bindresvport.blacklist
-%exclude /etc/netconfig
-%exclude %{_libdir}/pkgconfig/libtirpc.pc
 
 # sosdb-doc package
 %package doc
