@@ -221,6 +221,17 @@ struct dsos_query {
 	dsos_container_id cont_id;
 	struct ast *ast;
 	struct ods_rbn rbn;
+	/*
+	 * Read-ahead: the next batch, built by a read-ahead thread
+	 * after the previous one was returned. Protected by lock.
+	 */
+	enum dsos_query_ra_e {
+		DSOSQ_RA_NONE = 0,	/* nothing built or queued */
+		DSOSQ_RA_QUEUED,	/* a read-ahead thread will build it */
+		DSOSQ_RA_READY		/* ra_res/ra_eof hold the next batch */
+	} ra_state;
+	dsos_query_next_res ra_res;
+	int ra_eof;
 };
 
 static uint64_t next_handle = 1;
@@ -698,6 +709,9 @@ static void put_query(struct dsos_query *query)
 	if (!query)
 		return;
 	if (0 == __sync_sub_and_fetch(&query->ref_count, 1)) {
+		if (query->ra_state == DSOSQ_RA_READY)
+			xdr_free((xdrproc_t)xdr_dsos_query_next_res,
+				 (char *)&query->ra_res);
 		if (query->ast)
 			ast_destroy(query->ast);
 		pthread_mutex_destroy(&query->lock);
@@ -2068,6 +2082,16 @@ out_0:
 	return TRUE;
 }
 
+/* Forget a read-ahead batch. The caller must hold query->lock. */
+static void query_ra_discard(struct dsos_query *query)
+{
+	if (query->ra_state == DSOSQ_RA_READY)
+		xdr_free((xdrproc_t)xdr_dsos_query_next_res, (char *)&query->ra_res);
+	memset(&query->ra_res, 0, sizeof(query->ra_res));
+	/* A queued job finds DSOSQ_RA_NONE and does nothing */
+	query->ra_state = DSOSQ_RA_NONE;
+}
+
 bool_t query_select_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 			  dsos_query query_str, dsos_query_select_res *res,
 			  struct svc_req *rqst)
@@ -2095,6 +2119,7 @@ bool_t query_select_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 		goto out_1;
 	}
 	pthread_mutex_lock(&query->lock);
+	query_ra_discard(query);
 	if (query->ast)
 		ast_destroy(query->ast);
 	query->ast = ast_create(client->sos, query->handle);
@@ -2452,6 +2477,115 @@ empty:
 	res->dsos_query_next_res_u.error_msg = strdup(err_msg);
 }
 
+/*
+ * Query read-ahead
+ *
+ * After a QUERY_NEXT returns a batch that is not the last, the next
+ * batch is built by a read-ahead thread while the client consumes
+ * this one, so that the following QUERY_NEXT finds it ready. The
+ * build runs under query->lock, so a QUERY_NEXT that arrives while
+ * it runs waits for it and returns it. One that finds the job still
+ * queued takes it over and builds the batch itself.
+ *
+ * DSOSD_READAHEAD sets the number of read-ahead threads (default 2,
+ * 0 disables read-ahead).
+ */
+struct query_ra_job {
+	struct dsos_session *client;	/* holds a reference */
+	struct dsos_query *query;	/* holds a reference */
+	TAILQ_ENTRY(query_ra_job) link;
+};
+static TAILQ_HEAD(, query_ra_job) query_ra_q = TAILQ_HEAD_INITIALIZER(query_ra_q);
+static pthread_mutex_t query_ra_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t query_ra_cond = PTHREAD_COND_INITIALIZER;
+static pthread_once_t query_ra_once = PTHREAD_ONCE_INIT;
+static int query_ra_threads;
+
+static void *query_ra_proc(void *arg)
+{
+	struct query_ra_job *job;
+	struct dsos_query *query;
+	for (;;) {
+		pthread_mutex_lock(&query_ra_lock);
+		while (TAILQ_EMPTY(&query_ra_q))
+			pthread_cond_wait(&query_ra_cond, &query_ra_lock);
+		job = TAILQ_FIRST(&query_ra_q);
+		TAILQ_REMOVE(&query_ra_q, job, link);
+		pthread_mutex_unlock(&query_ra_lock);
+
+		query = job->query;
+		pthread_mutex_lock(&query->lock);
+		if (query->ra_state == DSOSQ_RA_QUEUED) {
+			query_next_build(job->client, query,
+					 &query->ra_res, &query->ra_eof);
+			query->ra_state = DSOSQ_RA_READY;
+		}
+		pthread_mutex_unlock(&query->lock);
+		put_query(query);
+		put_client(job->client);
+		free(job);
+	}
+	return NULL;
+}
+
+static void query_ra_init(void)
+{
+	pthread_t thread;
+	const char *s = getenv("DSOSD_READAHEAD");
+	int i, n = s ? atoi(s) : 2;
+	for (i = 0; i < n; i++) {
+		if (pthread_create(&thread, NULL, query_ra_proc, NULL))
+			break;
+		pthread_detach(thread);
+	}
+	query_ra_threads = i;
+}
+
+/* Queue a read-ahead of the next batch. The caller must hold query->lock. */
+static void query_ra_start(struct dsos_session *client, struct dsos_query *query)
+{
+	struct query_ra_job *job;
+
+	pthread_once(&query_ra_once, query_ra_init);
+	if (!query_ra_threads)
+		return;
+	job = malloc(sizeof(*job));
+	if (!job)
+		return;
+	__sync_add_and_fetch(&client->ref_count, 1);
+	__sync_add_and_fetch(&query->ref_count, 1);
+	job->client = client;
+	job->query = query;
+	query->ra_state = DSOSQ_RA_QUEUED;
+	pthread_mutex_lock(&query_ra_lock);
+	TAILQ_INSERT_TAIL(&query_ra_q, job, link);
+	pthread_cond_signal(&query_ra_cond);
+	pthread_mutex_unlock(&query_ra_lock);
+}
+
+/*
+ * Return the next batch, from the read-ahead if there is one, and
+ * start reading ahead the batch after it. The caller must hold
+ * query->lock.
+ */
+static void query_next_get(struct dsos_session *client,
+			   struct dsos_query *query,
+			   dsos_query_next_res *res, int *eof)
+{
+	if (query->ra_state == DSOSQ_RA_READY) {
+		*res = query->ra_res;
+		*eof = query->ra_eof;
+		memset(&query->ra_res, 0, sizeof(query->ra_res));
+		query->ra_state = DSOSQ_RA_NONE;
+	} else {
+		/* Nothing built yet: take over a queued job */
+		query->ra_state = DSOSQ_RA_NONE;
+		query_next_build(client, query, res, eof);
+	}
+	if (!res->error && !*eof)
+		query_ra_start(client, query);
+}
+
 bool_t query_next_1_svc(dsos_container_id cont_id, dsos_query_id query_id, dsos_query_next_res *res, struct svc_req *rqst)
 {
 	if (!authenticate_request(rqst, __func__))
@@ -2477,7 +2611,7 @@ bool_t query_next_1_svc(dsos_container_id cont_id, dsos_query_id query_id, dsos_
 		goto out_1;
 	}
 	pthread_mutex_lock(&query->lock);
-	query_next_build(client, query, res, &eof);
+	query_next_get(client, query, res, &eof);
 	pthread_mutex_unlock(&query->lock);
 	put_query(query);
 out_1:
@@ -2525,7 +2659,7 @@ bool_t query_next2_2_svc(dsos_container_id cont_id, dsos_query_id query_id,
 	if (max_count)
 		query->count = max_count < QUERY_OBJECT_COUNT_MAX
 			? max_count : QUERY_OBJECT_COUNT_MAX;
-	query_next_build(client, query, &res1, &eof);
+	query_next_get(client, query, &res1, &eof);
 	pthread_mutex_unlock(&query->lock);
 	put_query(query);
 
