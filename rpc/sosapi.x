@@ -217,6 +217,26 @@ union dsos_transaction_res switch (int error) {
 	string error_msg<>;
 };
 
+/*
+ * SOSVERS2 types
+ *
+ * QUERY_NEXT2 lets the client choose the batch size and tells it when
+ * a batch is the last one, so it can stop asking (and prefetching)
+ * without an extra round trip that returns DSOS_ERR_QUERY_EMPTY.
+ */
+struct dsos_query_next2_result {
+    int format;			/* The format of the data in the object list */
+    bool eof;			/* No more data after this batch */
+    dsos_obj_entry obj_array<>;
+};
+
+union dsos_query_next2_res switch (int error) {
+    case 0:
+	dsos_query_next2_result result;
+    default:
+	string error_msg<>;
+};
+
 const CONTAINER_OPS     = 100;
 const SCHEMA_OPS        = 200;
 const PARTITION_OPS     = 300;
@@ -280,4 +300,16 @@ program SOSDB {
 	dsos_obj_array_res INDEX_FIND_LE(dsos_container_id, dsos_schema_id, dsos_schema_attr, dsos_bytes) = 701;
 	dsos_obj_array_res INDEX_FIND_GE(dsos_container_id, dsos_schema_id, dsos_schema_attr, dsos_bytes) = 702;
     } = 1;
+
+    /*
+     * Version 2 lists only the procedures whose arguments or results
+     * changed. dsosd routes every other procedure number received
+     * on version 2 to the version 1 dispatcher, and the client sends
+     * those with the version 1 stubs (the encoding is identical; only
+     * the version in the call header differs).
+     */
+    version SOSVERS2 {
+	/* max_count: objects per batch, 0 for the server default */
+	dsos_query_next2_res QUERY_NEXT2(dsos_container_id, dsos_query_id, unsigned int max_count) = 602;
+    } = 2;
 } = 40009862;

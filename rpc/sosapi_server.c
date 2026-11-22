@@ -2133,17 +2133,17 @@ out_0:
 
 #define QUERY_OBJECT_COUNT	(65536)
 static int __make_query_obj_array(struct dsos_session *client, struct ast *ast,
-				  dsos_query_next_res *result)
+				  dsos_query_next_res *result, int count, int *eof)
 {
 	enum ast_eval_e eval;
 	sos_iter_t iter = ast->sos_iter;
-	int count = QUERY_OBJECT_COUNT;
 	sos_obj_t obj;
 	struct dsos_obj_entry *entry = NULL;
 	int obj_id, rc = 0;
 	ast_attr_entry_t attr_e;
 
 	memset(result, 0, sizeof(*result));
+	*eof = 0;
 	result->error = DSOS_ERR_QUERY_EMPTY;
 	result->dsos_query_next_res_u.result.obj_array.obj_array_val =
 		calloc(count, sizeof(dsos_obj_entry));
@@ -2163,6 +2163,7 @@ static int __make_query_obj_array(struct dsos_session *client, struct ast *ast,
 			continue;
 		case AST_EVAL_EMPTY:
 			sos_obj_put(obj);
+			*eof = 1;
 			goto out;
 		case AST_EVAL_MATCH:
 			break;
@@ -2213,6 +2214,9 @@ static int __make_query_obj_array(struct dsos_session *client, struct ast *ast,
 		if (ast->result_limit && ast->result_count >= ast->result_limit)
 			rc = ENOENT;
 	}
+	if (rc)
+		/* The iterator ran out or the limit was reached */
+		*eof = 1;
 out:
 	return result->error;
 err_0:
@@ -2220,17 +2224,17 @@ err_0:
 }
 
 static int __make_query_obj_bins(struct dsos_session *client, struct ast *ast,
-				 dsos_query_next_res *result)
+				  dsos_query_next_res *result, int count, int *eof)
 {
 	enum ast_eval_e eval;
 	sos_iter_t iter = ast->sos_iter;
-	int count = QUERY_OBJECT_COUNT;
 	sos_obj_t obj;
 	struct dsos_obj_entry *entry = NULL;
 	int obj_id, rc = 0;
 	ast_attr_entry_t attr_e;
 
 	memset(result, 0, sizeof(*result));
+	*eof = 0;
 	result->error = DSOS_ERR_QUERY_EMPTY;
 	result->dsos_query_next_res_u.result.obj_array.obj_array_val =
 		calloc(count, sizeof(dsos_obj_entry));
@@ -2249,6 +2253,7 @@ static int __make_query_obj_bins(struct dsos_session *client, struct ast *ast,
 			continue;
 		case AST_EVAL_EMPTY:
 			sos_obj_put(obj);
+			*eof = 1;
 			goto out;
 		case AST_EVAL_MATCH:
 			break;
@@ -2257,6 +2262,8 @@ static int __make_query_obj_bins(struct dsos_session *client, struct ast *ast,
 		if (!rc)
 			rc = sos_iter_next(iter);
 	}
+	if (rc)
+		*eof = 1;
 out:
 	obj_id = 0;
 	result->error = 0;
@@ -2286,17 +2293,17 @@ err_0:
 }
 
 static int __make_query_obj_group(struct dsos_session *client, struct ast *ast,
-				  dsos_query_next_res *result)
+				  dsos_query_next_res *result, int count, int *eof)
 {
 	enum ast_eval_e eval;
 	sos_iter_t iter = ast->sos_iter;
-	int count = QUERY_OBJECT_COUNT;
 	sos_obj_t obj;
 	struct dsos_obj_entry *entry = NULL;
 	int obj_id, rc = 0;
 	ast_attr_entry_t attr_e;
 
 	memset(result, 0, sizeof(*result));
+	*eof = 0;
 	result->error = DSOS_ERR_QUERY_EMPTY;
 	result->dsos_query_next_res_u.result.obj_array.obj_array_val =
 		calloc(count, sizeof(dsos_obj_entry));
@@ -2315,6 +2322,7 @@ static int __make_query_obj_group(struct dsos_session *client, struct ast *ast,
 			continue;
 		case AST_EVAL_EMPTY:
 			sos_obj_put(obj);
+			*eof = 1;
 			goto out;
 		case AST_EVAL_MATCH:
 			break;
@@ -2323,6 +2331,8 @@ static int __make_query_obj_group(struct dsos_session *client, struct ast *ast,
 		if (!rc)
 			rc = sos_iter_next(iter);
 	}
+	if (rc)
+		*eof = 1;
 out:
 	obj_id = 0;
 	result->error = 0;
@@ -2362,9 +2372,12 @@ struct ast_term *query_find_term(struct dsos_query *query, sos_attr_t filt_attr)
  */
 static void query_next_build(struct dsos_session *client,
 			     struct dsos_query *query,
-			     dsos_query_next_res *res)
+			     dsos_query_next_res *res, int *eof)
 {
 	int rc;
+	int count = query->count ? query->count : QUERY_OBJECT_COUNT;
+
+	*eof = 0;
 	char err_msg[256];
 	SOS_KEY(key);
 
@@ -2387,15 +2400,14 @@ static void query_next_build(struct dsos_session *client,
 		if (rc)
 			goto empty;
 		if (query->ast->bin_width)
-			rc = __make_query_obj_bins(client, query->ast, res);
+			rc = __make_query_obj_bins(client, query->ast, res, count, eof);
 		else if (!TAILQ_EMPTY(&query->ast->group_list))
-			rc = __make_query_obj_group(client, query->ast, res);
+			rc = __make_query_obj_group(client, query->ast, res, count, eof);
 		else
-			rc = __make_query_obj_array(client, query->ast, res);
-		if (!rc)
-			query->state = DSOSQ_STATE_NEXT;
-		else
+			rc = __make_query_obj_array(client, query->ast, res, count, eof);
+		if (rc)
 			goto empty;
+		query->state = *eof ? DSOSQ_STATE_EMPTY : DSOSQ_STATE_NEXT;
 		return;
 	case DSOSQ_STATE_NEXT:
 		if (query->ast->result_limit
@@ -2405,13 +2417,15 @@ static void query_next_build(struct dsos_session *client,
 		if (rc)
 			goto empty;
 		if (query->ast->bin_width)
-			rc = __make_query_obj_bins(client, query->ast, res);
+			rc = __make_query_obj_bins(client, query->ast, res, count, eof);
 		else if (!TAILQ_EMPTY(&query->ast->group_list))
-			rc = __make_query_obj_group(client, query->ast, res);
+			rc = __make_query_obj_group(client, query->ast, res, count, eof);
 		else
-			rc = __make_query_obj_array(client, query->ast, res);
+			rc = __make_query_obj_array(client, query->ast, res, count, eof);
 		if (rc)
 			goto empty;
+		if (*eof)
+			query->state = DSOSQ_STATE_EMPTY;
 		return;
 	case DSOSQ_STATE_EMPTY:
 		goto empty;
@@ -2422,6 +2436,7 @@ empty:
 	free(res->dsos_query_next_res_u.result.obj_array.obj_array_val);
 	memset(res, 0, sizeof(*res));
 	query->state = DSOSQ_STATE_EMPTY;
+	*eof = 1;
 	sprintf(err_msg, "No more data for query %ld.", query->handle);
 	res->error = DSOS_ERR_QUERY_EMPTY;
 	res->dsos_query_next_res_u.error_msg = strdup(err_msg);
@@ -2434,6 +2449,7 @@ bool_t query_next_1_svc(dsos_container_id cont_id, dsos_query_id query_id, dsos_
 	struct dsos_session *client;
 	struct dsos_query *query;
 	char err_msg[256];
+	int eof;
 
 	client = get_client(cont_id);
 	if (!client) {
@@ -2451,9 +2467,72 @@ bool_t query_next_1_svc(dsos_container_id cont_id, dsos_query_id query_id, dsos_
 		goto out_1;
 	}
 	pthread_mutex_lock(&query->lock);
-	query_next_build(client, query, res);
+	query_next_build(client, query, res, &eof);
 	pthread_mutex_unlock(&query->lock);
 	put_query(query);
+out_1:
+	put_client(client);
+out_0:
+	return TRUE;
+}
+
+/* Largest batch a client may ask for */
+#define QUERY_OBJECT_COUNT_MAX	(1024 * 1024)
+
+/*
+ * SOSVERS2: the client chooses the batch size and is told when the
+ * batch is the last one.
+ */
+bool_t query_next2_2_svc(dsos_container_id cont_id, dsos_query_id query_id,
+			 u_int max_count, dsos_query_next2_res *res,
+			 struct svc_req *rqst)
+{
+	struct dsos_session *client;
+	struct dsos_query *query;
+	dsos_query_next_res res1;
+	char err_msg[256];
+	int eof;
+
+	if (!authenticate_request(rqst, __func__))
+		return FALSE;
+	memset(res, 0, sizeof(*res));
+	client = get_client(cont_id);
+	if (!client) {
+		sprintf(err_msg, "Invalid container id %ld", cont_id);
+		res->error = DSOS_ERR_CLIENT;
+		res->dsos_query_next2_res_u.error_msg = strdup(err_msg);
+		goto out_0;
+	}
+	clock_gettime(CLOCK_REALTIME, &client->acc_time);
+	query = get_query(client, query_id);
+	if (!query) {
+		sprintf(err_msg, "Invalid query id %ld", query_id);
+		res->error = DSOS_ERR_QUERY_ID;
+		res->dsos_query_next2_res_u.error_msg = strdup(err_msg);
+		goto out_1;
+	}
+	pthread_mutex_lock(&query->lock);
+	if (max_count)
+		query->count = max_count < QUERY_OBJECT_COUNT_MAX
+			? max_count : QUERY_OBJECT_COUNT_MAX;
+	query_next_build(client, query, &res1, &eof);
+	pthread_mutex_unlock(&query->lock);
+	put_query(query);
+
+	/* Move the version 1 result into the version 2 result */
+	res->error = res1.error;
+	if (res1.error) {
+		res->dsos_query_next2_res_u.error_msg =
+			res1.dsos_query_next_res_u.error_msg;
+	} else {
+		res->dsos_query_next2_res_u.result.format =
+			res1.dsos_query_next_res_u.result.format;
+		res->dsos_query_next2_res_u.result.eof = eof;
+		res->dsos_query_next2_res_u.result.obj_array.obj_array_len =
+			res1.dsos_query_next_res_u.result.obj_array.obj_array_len;
+		res->dsos_query_next2_res_u.result.obj_array.obj_array_val =
+			res1.dsos_query_next_res_u.result.obj_array.obj_array_val;
+	}
 out_1:
 	put_client(client);
 out_0:
@@ -2499,6 +2578,12 @@ bool_t query_destroy_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 	put_client(client);
  out_0:
 	return TRUE;
+}
+
+int sosdb_2_freeresult (SVCXPRT *transp, xdrproc_t xdr_result, caddr_t result)
+{
+	xdr_free (xdr_result, result);
+	return 1;
 }
 
 int sosdb_1_freeresult (SVCXPRT *transp, xdrproc_t xdr_result, caddr_t result)

@@ -217,7 +217,9 @@ typedef struct dsos_client_request_s {
 		struct query_next_rqst_s {
 			dsos_query_t query;
 			dsos_query_options opts;
+			int v2;			/* res2 holds the result */
 			dsos_query_next_res res;
+			dsos_query_next2_res res2;
 		} query_next;
 
 		struct query_destroy_rqst_s {
@@ -244,6 +246,7 @@ struct dsos_conn_s {
 	struct dsos_client_s *client;
 	int idx;
 	CLIENT *clnt;
+	rpcvers_t vers;			/* negotiated protocol version */
 	pthread_mutex_t *lock;		/* serializes use of clnt */
 	pthread_mutex_t own_lock;
 	pthread_t thread;
@@ -316,6 +319,30 @@ struct dsos_part_s {
 	int handles[];		/* Array of partition handles from each server */
 };
 
+struct dsos_req_s;
+
+/*
+ * Per-server state for a query or iterator that is streaming objects
+ * from every server.
+ *
+ * count	objects from this server buffered on the client
+ * eof		the server has no more objects
+ * last_batch	objects in the last batch the server returned
+ * inflight	an outstanding refill request, or NULL
+ *
+ * When count drops to the low-water mark (half of last_batch) the
+ * next batch is requested without waiting for it (prefetch). A
+ * merge may only take the minimum object while every server that
+ * isn't at eof has at least one object buffered, so when count
+ * reaches zero the consumer waits for the outstanding refill.
+ */
+struct dsos_fetch_s {
+	int count;
+	int eof;
+	int last_batch;
+	struct dsos_req_s *inflight;
+};
+
 /* This structure maintains a reference to an object in a tree sorted
  * by the object iterator/query key. This tree is used to maintain a
  * cache of sorted objects so that queries and iterators can return
@@ -342,7 +369,7 @@ struct dsos_iter_s {
 	dsos_schema_t schema;		/* The schema for objects on this iterator */
 	sos_attr_t key_attr;		/* The attribute that is the key */
 	dsos_iter_id *handles;		/* Server specific handle */
-	int *counts;			/* Objects in tree from each client */
+	struct dsos_fetch_s *fetch;	/* Per server streaming state */
 	pthread_mutex_t obj_tree_lock;
 	struct ods_rbt obj_tree;	/* RBT of objects indexed by key_attr */
 };
@@ -357,9 +384,10 @@ struct dsos_query_s {
 	dsos_container_t cont;		/* The container */
 	int conn;			/* Connection index used for this query */
 	dsos_query_id *handles;		/* Server specific handle */
-	int *counts;			/* Objects in tree from each client */
+	struct dsos_fetch_s *fetch;	/* Per server streaming state */
 	sos_schema_t schema;		/* The schema for objects on this iterator */
 	sos_attr_t key_attr;		/* The attribute that is the key */
+	u_int batch;			/* Objects per QUERY_NEXT2 (0 = server default) */
 	pthread_mutex_t obj_tree_lock;
 	struct ods_rbt obj_tree;	/* RBT of objects indexed by key_attr */
 	char err_msg[256];
@@ -755,6 +783,48 @@ static void cache_sos_object(struct ods_rbt *tree, sos_obj_t obj, sos_attr_t key
 	ods_rbt_ins(tree, &tree_ref->rbn);
 }
 
+/*
+ * Streaming refill helpers shared by queries and iterators. See
+ * struct dsos_fetch_s.
+ */
+static int dsos_prefetch_enabled(void)
+{
+	static int enabled = -1;
+	if (enabled < 0) {
+		const char *s = getenv("DSOS_PREFETCH");
+		enabled = (s && 0 == strcmp(s, "0")) ? 0 : 1;
+	}
+	return enabled;
+}
+
+/* Buffered object count at or below which the next batch is requested */
+static int fetch_low_water(struct dsos_fetch_s *f)
+{
+	if (!dsos_prefetch_enabled())
+		return 0;
+	return f->last_batch > 2 ? f->last_batch / 2 : 1;
+}
+
+/* Wait for this server's outstanding refill, if any */
+static void fetch_wait(struct dsos_fetch_s *f)
+{
+	dsos_res_t res;
+	dsos_req_t req = f->inflight;
+	if (!req)
+		return;
+	f->inflight = NULL;
+	(void)req_wait(req, &res);
+}
+
+/* Wait for every outstanding refill and forget the streaming state */
+static void fetch_reset(struct dsos_fetch_s *fetch, int count)
+{
+	int i;
+	for (i = 0; i < count; i++)
+		fetch_wait(&fetch[i]);
+	memset(fetch, 0, count * sizeof(*fetch));
+}
+
 static sos_obj_t sos_obj_from_entry(int client_id, sos_schema_t schema, dsos_obj_entry *obj_e)
 {
 	sos_obj_ref_t *ref;
@@ -1022,20 +1092,29 @@ static int send_request(struct dsos_conn_s *conn, dsos_client_request_t rqst)
 		break;
 	case REQ_QUERY_NEXT:
 		memset(&rqst->query_next.res, 0, sizeof(rqst->query_next.res));
-		pthread_mutex_lock(conn->lock);
-		rqst->rpc_err = query_next_1(rqst->query_next.query->cont->handles[client->client_id],
-					     rqst->query_next.query->handles[client->client_id],
-					     &rqst->query_next.res,
-					     conn->clnt);
-		pthread_mutex_unlock(conn->lock);
-		op_name = "query_next_1";
+		memset(&rqst->query_next.res2, 0, sizeof(rqst->query_next.res2));
+		if (conn->vers >= SOSVERS2) {
+			rqst->query_next.v2 = 1;
+			pthread_mutex_lock(conn->lock);
+			rqst->rpc_err = query_next2_2(rqst->query_next.query->cont->handles[client->client_id],
+						      rqst->query_next.query->handles[client->client_id],
+						      rqst->query_next.query->batch,
+						      &rqst->query_next.res2,
+						      conn->clnt);
+			pthread_mutex_unlock(conn->lock);
+			op_name = "query_next2_2";
+		} else {
+			pthread_mutex_lock(conn->lock);
+			rqst->rpc_err = query_next_1(rqst->query_next.query->cont->handles[client->client_id],
+						     rqst->query_next.query->handles[client->client_id],
+						     &rqst->query_next.res,
+						     conn->clnt);
+			pthread_mutex_unlock(conn->lock);
+			op_name = "query_next_1";
+		}
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
-		if (rqst->query_next.res.error) {
-			g_last_err = rqst->query_next.res.error;
-			err_msg = rqst->query_next.res.dsos_query_next_res_u.error_msg;
-			goto op_err;
-		}
+		/* An empty query is the normal end, not an error to report */
 		break;
 	case REQ_CONTAINER_OPEN:
 		memset(&rqst->open.res, 0, sizeof(rqst->open.res));
@@ -1295,15 +1374,51 @@ void dsos_session_close(dsos_session_t sess)
 	}
 }
 
-/* Create a connection to the host with our auth and timeout settings */
-static CLIENT *dsos_conn_create(const char *host, rpcvers_t vers)
+/*
+ * Create a connection to the host with our auth and timeout
+ * settings, using the newest protocol version the server supports.
+ * DSOS_PROTOCOL_VERSION=1 forces version 1.
+ */
+static CLIENT *dsos_conn_create(const char *host, rpcvers_t *pvers)
 {
 	struct timeval timeout = {
 		600, 0
 	};
-	CLIENT *clnt = dsos_clnt_create(host, vers);
-	if (!clnt)
-		return NULL;
+	struct timeval ping_timeout = {
+		30, 0
+	};
+	const char *force = getenv("DSOS_PROTOCOL_VERSION");
+	rpcvers_t vers = SOSVERS2;
+	enum clnt_stat stat;
+	CLIENT *clnt;
+
+	if (force && atoi(force) == SOSVERS)
+		vers = SOSVERS;
+	for (;;) {
+		clnt = dsos_clnt_create(host, vers);
+		if (clnt && vers == SOSVERS)
+			break;
+		if (clnt) {
+			/*
+			 * A direct host:port connection isn't checked
+			 * against the portmapper; ping to find out if
+			 * the server speaks this version.
+			 */
+			stat = clnt_call(clnt, NULLPROC,
+					 (xdrproc_t)xdr_void, NULL,
+					 (xdrproc_t)xdr_void, NULL, ping_timeout);
+			if (stat == RPC_SUCCESS)
+				break;
+			clnt_destroy(clnt);
+			if (stat != RPC_PROGVERSMISMATCH)
+				return NULL;
+		}
+		if (vers == SOSVERS)
+			return NULL;
+		/* Old server: fall back to version 1 */
+		vers = SOSVERS;
+	}
+	*pvers = vers;
 	clnt->cl_auth = authsys_create_default();
 #ifdef __not_yet__
 	char servername[MAXNETNAMELEN];
@@ -1410,7 +1525,7 @@ dsos_session_t dsos_session_open(const char *config_file)
 			conn->client = client;
 			conn->idx = c;
 			TAILQ_INIT(&conn->pin_q);
-			conn->clnt = dsos_conn_create(session->hosts[i], SOSVERS);
+			conn->clnt = dsos_conn_create(session->hosts[i], &conn->vers);
 			if (conn->clnt == NULL) {
 				fprintf(stderr, "Error creating client %d connection %d\n", i, c);
 				errno = ENOTCONN;
@@ -2638,6 +2753,8 @@ static int64_t key_comparator(void *a, const void *b, void *arg)
 	return sos_value_cmp((sos_value_t)a, (sos_value_t)b);
 }
 
+static void reset_iter_obj_tree(dsos_iter_t iter);
+
 void dsos_iter_delete(dsos_iter_t iter)
 {
 	int i;
@@ -2646,6 +2763,7 @@ void dsos_iter_delete(dsos_iter_t iter)
 	int res;
 	if (!iter)
 		return;
+	reset_iter_obj_tree(iter);	/* waits for any prefetch */
 	for (i = 0; i < iter->cont->handle_count; i++) {
 		client = &iter->cont->sess->clients[i];
 		pthread_mutex_lock(&client->rpc_lock);
@@ -2662,6 +2780,9 @@ void dsos_iter_delete(dsos_iter_t iter)
 		}
 		pthread_mutex_unlock(&client->rpc_lock);
 	}
+	free(iter->fetch);
+	free(iter->handles);
+	free(iter);
 }
 
 dsos_iter_t dsos_iter_create(dsos_container_t cont, dsos_schema_t schema,
@@ -2694,8 +2815,8 @@ dsos_iter_t dsos_iter_create(dsos_container_t cont, dsos_schema_t schema,
 		errno = ENOMEM;
 		goto err_0;
 	}
-	iter->counts = calloc(cont->handle_count, sizeof(int));
-	if (!iter->counts) {
+	iter->fetch = calloc(cont->handle_count, sizeof(*iter->fetch));
+	if (!iter->fetch) {
 		errno = ENOMEM;
 		goto err_1;
 	}
@@ -2731,7 +2852,7 @@ err_2:
 					&res, client->client);
 		pthread_mutex_unlock(&client->rpc_lock);
 	}
-	free(iter->counts);
+	free(iter->fetch);
 err_1:
 	free(iter->handles);
 err_0:
@@ -2785,14 +2906,16 @@ static void reset_obj_tree(struct ods_rbt *obj_tree)
  */
 static inline void reset_iter_obj_tree(dsos_iter_t iter)
 {
+	fetch_reset(iter->fetch, iter->cont->handle_count);
 	reset_obj_tree(&iter->obj_tree);
 }
 
 /*
  * Completion for REQ_ITER_OBJ: add the server's objects to the
- * iterator's object tree. Runs on the thread that waits for the
- * request. res->res[client_id] is ENOENT if the server returned no
- * objects.
+ * iterator's object tree and update the server's streaming state.
+ * Runs on the thread that waits for the request.
+ * res->res[client_id] is ENOENT if the server returned no objects,
+ * which marks the server as finished.
  */
 static int iter_obj_complete_fn(dsos_client_t client,
 				dsos_client_request_t request,
@@ -2819,15 +2942,18 @@ static int iter_obj_complete_fn(dsos_client_t client,
 		err = ENOENT;
 		goto out;
 	}
+	pthread_mutex_lock(&iter->obj_tree_lock);
 	for (count = 0; count < entry_count; count++) {
 		obj_e = &r->res.dsos_obj_array_res_u.obj_array.obj_array_val[count];
 		obj = sos_obj_from_entry(client_id, iter->schema->schema, obj_e);
-		pthread_mutex_lock(&iter->obj_tree_lock);
 		cache_sos_object(&iter->obj_tree, obj, iter->key_attr);
-		pthread_mutex_unlock(&iter->obj_tree_lock);
-		iter->counts[client_id] += 1;
 	}
+	pthread_mutex_unlock(&iter->obj_tree_lock);
+	iter->fetch[client_id].count += entry_count;
+	iter->fetch[client_id].last_batch = entry_count;
 out:
+	if (err)
+		iter->fetch[client_id].eof = 1;
 	if (!request->rpc_err)
 		xdr_free((xdrproc_t)xdr_dsos_obj_array_res, (char *)&r->res);
 	free(r->bytes.dsos_bytes_val);
@@ -2856,14 +2982,31 @@ static int iter_obj_fetch(dsos_iter_t iter, uint64_t client_mask,
 	return rc;
 }
 
-static int iter_obj_find(dsos_iter_t iter, int client_id, sos_key_t key)
+/*
+ * Called after an object from client_id is consumed. Requests the
+ * server's next batch without waiting once its buffered count reaches
+ * the low-water mark, and waits for it only when nothing from the
+ * server is left, so that the merge can always see every server's
+ * next object.
+ */
+static void iter_obj_refill(dsos_iter_t iter, int client_id)
 {
-	return iter_obj_fetch(iter, 1L << client_id, iter->action, key);
-}
-
-static int iter_obj_add(dsos_iter_t iter, int client_id)
-{
-	return iter_obj_fetch(iter, 1L << client_id, iter->action, NULL);
+	struct dsos_fetch_s *f = &iter->fetch[client_id];
+	if (f->eof)
+		return;
+	if (!f->inflight && f->count <= fetch_low_water(f))
+		f->inflight = submit(iter->cont->sess, 1L << client_id,
+				     iter_obj_complete_fn, REQ_ITER_OBJ,
+				     iter, iter->action, NULL);
+	if (f->count)
+		return;
+	if (!f->inflight) {
+		f->eof = 1;	/* ENOMEM */
+		return;
+	}
+	fetch_wait(f);
+	if (!f->count)
+		f->eof = 1;
 }
 
 static sos_obj_t iter_obj(dsos_iter_t iter, struct ods_rbn *rbn)
@@ -2888,14 +3031,8 @@ static sos_obj_t iter_obj(dsos_iter_t iter, struct ods_rbn *rbn)
 	 */
 	obj_ref = sos_obj_ref_ptr(obj);
 	client_id = obj_ref->dsos_ref.client_id;
-	iter->counts[client_id] -= 1;
-	if (0 == iter->counts[client_id]) {
-		rc = iter_obj_add(iter, client_id);
-		if (rc) {
-			/* This client is exausted, -1 means empty */
-			iter->counts[client_id] = -1;
-		}
-	}
+	iter->fetch[client_id].count -= 1;
+	iter_obj_refill(iter, client_id);
 	free(tree_ref);
 	return obj;
 }
@@ -3058,6 +3195,24 @@ query_create_complete_fn(dsos_client_t client,
 	return 0;
 }
 
+/*
+ * Objects per QUERY_NEXT2 batch. Smaller batches than the server's
+ * default (65536) let the first objects arrive sooner and keep the
+ * pipeline full; DSOS_QUERY_BATCH overrides it, 0 means the server
+ * default.
+ */
+static u_int dsos_query_batch(void)
+{
+	static long batch = -1;
+	if (batch < 0) {
+		const char *s = getenv("DSOS_QUERY_BATCH");
+		batch = s ? strtol(s, NULL, 0) : 16384;
+		if (batch < 0)
+			batch = 0;
+	}
+	return (u_int)batch;
+}
+
 dsos_query_t dsos_query_create(dsos_container_t cont)
 {
 	dsos_res_t res;
@@ -3073,11 +3228,12 @@ dsos_query_t dsos_query_create(dsos_container_t cont)
 		errno = ENOMEM;
 		goto err_0;
 	}
-	query->counts = calloc(cont->handle_count, sizeof(int));
-	if (!query->counts) {
+	query->fetch = calloc(cont->handle_count, sizeof(*query->fetch));
+	if (!query->fetch) {
 		errno = ENOMEM;
 		goto err_1;
 	}
+	query->batch = dsos_query_batch();
 	pthread_mutex_init(&query->obj_tree_lock, NULL);
 	ods_rbt_init(&query->obj_tree, key_comparator, NULL);
 
@@ -3090,7 +3246,7 @@ dsos_query_t dsos_query_create(dsos_container_t cont)
 		goto err_2;
 	return query;
 err_2:
-	free(query->counts);
+	free(query->fetch);
 err_1:
 	free(query->handles);
 err_0:
@@ -3103,18 +3259,7 @@ err_0:
  */
 static void reset_query_obj_tree(dsos_query_t query)
 {
-	sos_obj_t obj;
-	dsos_tree_ref_t ref;
-	struct ods_rbn *rbn;
-
-	while (NULL != (rbn = ods_rbt_min(&query->obj_tree))) {
-		ref = container_of(rbn, struct dsos_tree_ref_s, rbn);
-		obj = ref->obj;
-		ods_rbt_del(&query->obj_tree, rbn);
-		sos_value_put(&ref->key_value);
-		sos_obj_put(obj);
-		free(ref);
-	}
+	reset_obj_tree(&query->obj_tree);
 }
 
 
@@ -3143,12 +3288,15 @@ query_destroy_complete_fn(dsos_client_t client,
 void dsos_query_destroy(dsos_query_t query)
 {
 	dsos_res_t res;
-	int rc = submit_wait(query->cont->sess, -1, query_destroy_complete_fn, &res,
-			     REQ_QUERY_DESTROY, query);
+	int rc;
+
+	fetch_reset(query->fetch, query->cont->handle_count);
+	rc = submit_wait(query->cont->sess, -1, query_destroy_complete_fn, &res,
+			 REQ_QUERY_DESTROY, query);
 	reset_query_obj_tree(query);
 	sos_schema_free(query->schema);
 	free(query->handles);
-	free(query->counts);
+	free(query->fetch);
 	free(query);
 }
 
@@ -3192,8 +3340,13 @@ query_select_complete_fn(dsos_client_t client,
 int dsos_query_select(dsos_query_t query, const char *clause)
 {
 	dsos_res_t res;
-	int rc = submit_wait(query->cont->sess, -1, query_select_complete_fn, &res,
-			     REQ_QUERY_SELECT, query, clause);
+	int rc;
+
+	/* A prefetched batch from the previous select must not leak in */
+	fetch_reset(query->fetch, query->cont->handle_count);
+	reset_query_obj_tree(query);
+	rc = submit_wait(query->cont->sess, -1, query_select_complete_fn, &res,
+			 REQ_QUERY_SELECT, query, clause);
 	if (rc)
 		return rc;
 	if (res.any_err == 0)
@@ -3204,31 +3357,53 @@ int dsos_query_select(dsos_query_t query, const char *clause)
 }
 
 
+/*
+ * Completion for REQ_QUERY_NEXT (v1) and QUERY_NEXT2 (v2): add the
+ * server's batch to the object tree and update its streaming state.
+ * Runs on the thread that waits for the request.
+ */
 static int
 query_next_complete_fn(dsos_client_t client,
 		       dsos_client_request_t request,
 		       dsos_res_t *res)
 {
+	dsos_query_t query = request->query_next.query;
+	struct dsos_fetch_s *f = &query->fetch[client->client_id];
+	dsos_obj_entry *entries;
 	dsos_obj_entry *obj_e;
 	u_int count, entry_count;
+	int error, eof;
 	sos_obj_t obj;
 	sos_obj_ref_t *obj_ref;
 
-	if (request->rpc_err || request->query_next.res.error) {
-		/*
-		 * On error the result union holds error_msg, not the
-		 * object array. This server has no more data.
-		 */
-		request->query_next.query->counts[client->client_id] = -1;
-		xdr_free((xdrproc_t)xdr_dsos_query_next_res, (char *)&request->query_next.res);
+	if (request->rpc_err) {
+		f->eof = 1;
 		return 0;
 	}
-	/* Build the objects from the array */
-	entry_count = request->query_next.res.dsos_query_next_res_u.result.obj_array.obj_array_len;
+	if (request->query_next.v2) {
+		error = request->query_next.res2.error;
+		entries = request->query_next.res2.dsos_query_next2_res_u.result.obj_array.obj_array_val;
+		entry_count = request->query_next.res2.dsos_query_next2_res_u.result.obj_array.obj_array_len;
+		eof = request->query_next.res2.dsos_query_next2_res_u.result.eof;
+	} else {
+		error = request->query_next.res.error;
+		entries = request->query_next.res.dsos_query_next_res_u.result.obj_array.obj_array_val;
+		entry_count = request->query_next.res.dsos_query_next_res_u.result.obj_array.obj_array_len;
+		eof = 0;
+	}
+	/*
+	 * On error (including DSOS_ERR_QUERY_EMPTY) the result union
+	 * holds error_msg, not the object array. This server has no
+	 * more data.
+	 */
+	if (error) {
+		f->eof = 1;
+		goto out;
+	}
+	pthread_mutex_lock(&query->obj_tree_lock);
 	for (count = 0; count < entry_count; count++) {
-		obj_e = &request->query_next.res.dsos_query_next_res_u.
-			result.obj_array.obj_array_val[count];
-		obj = sos_obj_new_from_data(request->query_next.query->schema,
+		obj_e = &entries[count];
+		obj = sos_obj_new_from_data(query->schema,
 					    obj_e->value.dsos_obj_value_val,
 					    obj_e->value.dsos_obj_value_len);
 		obj_ref = sos_obj_ref_ptr(obj);
@@ -3237,23 +3412,39 @@ query_next_complete_fn(dsos_client_t client,
 		obj_ref->dsos_ref.part_id = obj_e->part_id;
 		obj_ref->dsos_ref.schema_id = obj_e->schema_id;
 		obj_ref->dsos_ref.obj_ref = 0;
-		pthread_mutex_lock(&request->query_next.query->obj_tree_lock);
-		cache_sos_object(&request->query_next.query->obj_tree,
-			      obj, request->query_next.query->key_attr);
-		pthread_mutex_unlock(&request->query_next.query->obj_tree_lock);
-
-		request->query_next.query->counts[client->client_id] += 1;
+		cache_sos_object(&query->obj_tree, obj, query->key_attr);
 	}
-	xdr_free((xdrproc_t)xdr_dsos_query_next_res, (char *)&request->query_next.res);
+	pthread_mutex_unlock(&query->obj_tree_lock);
+	f->count += entry_count;
+	f->last_batch = entry_count;
+	if (eof || !entry_count)
+		f->eof = 1;
+out:
+	if (request->query_next.v2)
+		xdr_free((xdrproc_t)xdr_dsos_query_next2_res, (char *)&request->query_next.res2);
+	else
+		xdr_free((xdrproc_t)xdr_dsos_query_next_res, (char *)&request->query_next.res);
 	return 0;
 }
 
-static int query_obj_add(dsos_query_t query, uint64_t client_mask)
+/* See iter_obj_refill() */
+static void query_obj_refill(dsos_query_t query, int client_id)
 {
-	dsos_res_t res;
-	int rc = submit_wait(query->cont->sess, client_mask, query_next_complete_fn, &res,
-			     REQ_QUERY_NEXT, query);
-	return res.any_err;
+	struct dsos_fetch_s *f = &query->fetch[client_id];
+	if (f->eof)
+		return;
+	if (!f->inflight && f->count <= fetch_low_water(f))
+		f->inflight = submit(query->cont->sess, 1L << client_id,
+				     query_next_complete_fn, REQ_QUERY_NEXT, query);
+	if (f->count)
+		return;
+	if (!f->inflight) {
+		f->eof = 1;	/* ENOMEM */
+		return;
+	}
+	fetch_wait(f);
+	if (!f->count)
+		f->eof = 1;
 }
 
 static sos_obj_t query_obj(dsos_query_t query, struct ods_rbn *rbn)
@@ -3261,10 +3452,12 @@ static sos_obj_t query_obj(dsos_query_t query, struct ods_rbn *rbn)
 	sos_obj_t obj;
 	dsos_tree_ref_t tree_ref;
 	sos_obj_ref_t *obj_ref;
-	int rc, client_id;
+	int client_id;
 
-	if (!rbn)
+	if (!rbn) {
+		errno = ENOENT;
 		return NULL;
+	}
 
 	tree_ref = container_of(rbn, struct dsos_tree_ref_s, rbn);
 	obj = tree_ref->obj;
@@ -3274,19 +3467,8 @@ static sos_obj_t query_obj(dsos_query_t query, struct ods_rbn *rbn)
 
 	obj_ref = sos_obj_ref_ptr(obj);
 	client_id = obj_ref->dsos_ref.client_id;
-	/*
-	 * If all objects from a given client have been consumed,
-	 * replenish the tree with more objects from that client.
-	 */
-	query->counts[client_id] -= 1;
-	if (0 == query->counts[client_id]) {
-		rc = query_obj_add(query, 1L << client_id);
-		if (rc || query->counts[client_id] <= 0) {
-			errno = ENOENT;
-			/* This client is exausted, -1 means empty */
-			query->counts[client_id] = -1;
-		}
-	}
+	query->fetch[client_id].count -= 1;
+	query_obj_refill(query, client_id);
 	return obj;
 }
 
@@ -3298,13 +3480,16 @@ static sos_obj_t query_obj_min(dsos_query_t query)
 
 sos_obj_t dsos_query_next(dsos_query_t query)
 {
-	int client_id, rc;
+	dsos_res_t res;
+	int rc;
 	switch (query->state) {
 	case DSOS_QUERY_NEXT:
 		break;
 	case DSOS_QUERY_SELECT:
+		/* Fill from every server, then refill from each as needed */
 		query->state = DSOS_QUERY_EMPTY;
-		rc = query_obj_add(query, -1);
+		rc = submit_wait(query->cont->sess, -1, query_next_complete_fn,
+				 &res, REQ_QUERY_NEXT, query);
 		if (!rc)
 			query->state = DSOS_QUERY_NEXT;
 		break;

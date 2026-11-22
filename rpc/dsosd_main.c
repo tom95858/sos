@@ -42,6 +42,33 @@
 #include "dsosd.h"
 
 extern void sosdb_1(struct svc_req *rqstp, SVCXPRT *transp);
+extern void sosdb_2(struct svc_req *rqstp, SVCXPRT *transp);
+
+/*
+ * SOSVERS2 lists only the procedures that changed (see sosapi.x).
+ * Route those to the version 2 dispatcher and everything else,
+ * including NULLPROC, to version 1.
+ */
+static void sosdb_2_dispatch(struct svc_req *rqstp, SVCXPRT *transp)
+{
+	switch (rqstp->rq_proc) {
+	case QUERY_NEXT2:
+		sosdb_2(rqstp, transp);
+		break;
+	default:
+		sosdb_1(rqstp, transp);
+		break;
+	}
+}
+
+struct dsos_version {
+	rpcvers_t vers;
+	void (*dispatch)(struct svc_req *, SVCXPRT *);
+} dsos_versions[] = {
+	{ SOSVERS, sosdb_1 },
+	{ SOSVERS2, sosdb_2_dispatch },
+};
+#define DSOS_VERSION_COUNT (sizeof(dsos_versions) / sizeof(dsos_versions[0]))
 
 struct close_cb {
 	dsosd_conn_close_fn fn;
@@ -189,7 +216,7 @@ int main(int argc, char **argv)
 	const char *port_str = getenv("DSOSD_PORT");
 	int port = port_str ? atoi(port_str) : 0;
 	int tcp_fd = RPC_ANYSOCK;
-	int rc;
+	int rc, i;
 
 	signal(SIGPIPE, SIG_IGN);
 
@@ -201,7 +228,8 @@ int main(int argc, char **argv)
 			exit(1);
 		}
 	} else {
-		pmap_unset(SOSDB, SOSVERS);
+		for (i = 0; i < DSOS_VERSION_COUNT; i++)
+			pmap_unset(SOSDB, dsos_versions[i].vers);
 	}
 
 	udp = NULL;
@@ -211,9 +239,13 @@ int main(int argc, char **argv)
 			fprintf(stderr, "dsosd: cannot create udp service.\n");
 			exit(1);
 		}
-		if (!svc_register(udp, SOSDB, SOSVERS, sosdb_1, IPPROTO_UDP)) {
-			fprintf(stderr, "dsosd: unable to register (SOSDB, SOSVERS, udp).\n");
-			exit(1);
+		for (i = 0; i < DSOS_VERSION_COUNT; i++) {
+			if (!svc_register(udp, SOSDB, dsos_versions[i].vers,
+					  dsos_versions[i].dispatch, IPPROTO_UDP)) {
+				fprintf(stderr, "dsosd: unable to register "
+					"(SOSDB, %d, udp).\n", (int)dsos_versions[i].vers);
+				exit(1);
+			}
 		}
 	}
 
@@ -222,9 +254,13 @@ int main(int argc, char **argv)
 		fprintf(stderr, "dsosd: cannot create tcp service.\n");
 		exit(1);
 	}
-	if (!svc_register(tcp, SOSDB, SOSVERS, sosdb_1, IPPROTO_TCP)) {
+	for (i = 0; i < DSOS_VERSION_COUNT; i++) {
+		if (svc_register(tcp, SOSDB, dsos_versions[i].vers,
+				 dsos_versions[i].dispatch, IPPROTO_TCP))
+			continue;
 		if (!port) {
-			fprintf(stderr, "dsosd: unable to register (SOSDB, SOSVERS, tcp).\n");
+			fprintf(stderr, "dsosd: unable to register (SOSDB, %d, tcp).\n",
+				(int)dsos_versions[i].vers);
 			exit(1);
 		}
 		/*
@@ -232,8 +268,9 @@ int main(int argc, char **argv)
 		 * before talking to the portmapper); only the portmapper
 		 * registration failed, e.g. another dsosd on this host.
 		 */
-		fprintf(stderr, "dsosd: portmapper registration failed, "
-			"serving unregistered on port %d\n", port);
+		fprintf(stderr, "dsosd: portmapper registration of version %d "
+			"failed, serving unregistered on port %d\n",
+			(int)dsos_versions[i].vers, port);
 	}
 
 	for (;;) {
