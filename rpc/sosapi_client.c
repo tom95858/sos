@@ -65,6 +65,7 @@ typedef struct dsos_client_request_s {
 	enum clnt_stat rpc_err;
 	dsos_completion_t completion;			/* shared between multiple requests */
 	int detached;		/* nobody waits; the request thread frees it */
+	int conn;		/* connection index to use, -1 for any */
 
 	enum dsos_client_request_type_e {
 		REQ_CONTAINER_OPEN = 1,
@@ -87,7 +88,8 @@ typedef struct dsos_client_request_s {
 		REQ_QUERY_CREATE,
 		REQ_QUERY_SELECT,
 		REQ_QUERY_NEXT,
-		REQ_QUERY_DESTROY
+		REQ_QUERY_DESTROY,
+		REQ_ITER_OBJ
 	} kind;
 
 	union {
@@ -222,26 +224,50 @@ typedef struct dsos_client_request_s {
 			dsos_query_t query;
 			dsos_query_destroy_res res;
 		} query_destroy;
+
+		struct iter_obj_rqst_s {
+			struct dsos_iter_s *iter;
+			int action;		/* enum iter_action */
+			dsos_bytes bytes;	/* key for the find actions */
+			dsos_obj_array_res res;
+		} iter_obj;
 	};
 } *dsos_client_request_t;
 
+/*
+ * A connection to a server. Each connection has a thread that sends
+ * one request at a time; requests either go to the client's shared
+ * queue (any connection) or to a connection's own queue when they
+ * must stay ordered with other requests (see request_conn()).
+ */
+struct dsos_conn_s {
+	struct dsos_client_s *client;
+	int idx;
+	CLIENT *clnt;
+	pthread_mutex_t *lock;		/* serializes use of clnt */
+	pthread_mutex_t own_lock;
+	pthread_t thread;
+	TAILQ_HEAD(conn_request_q, dsos_client_request_s) pin_q;
+};
+
 struct dsos_client_s {
-	CLIENT *client;
+	CLIENT *client;			/* == conns[0].clnt, for direct calls */
 	char *host;
-	pthread_mutex_t rpc_lock;
+	pthread_mutex_t rpc_lock;	/* == *conns[0].lock */
 	int client_id;
 	int shutdown;
-	pthread_t request_thread;
+	int conn_count;
+	struct dsos_conn_s *conns;
 	int queue_depth;
 	double obj_count;
 	double request_count;
 	/* Transaction timestamps */
 	struct timespec x_start;
 	struct timespec x_end;
-	/* General request queue */
+	/* General request queue, and the lock for every conn's pin_q */
 	TAILQ_HEAD(client_request_s, dsos_client_request_s) request_q;
 	pthread_mutex_t request_q_lock;
-	sem_t request_sem;
+	pthread_cond_t request_cond;
 	/* Requests queued here between x_start and x_end */
 	pthread_mutex_t x_queue_lock;
 	pthread_cond_t x_queue_cond;
@@ -251,6 +277,8 @@ struct dsos_client_s {
 struct dsos_session_s {
 	int client_count;	/* Number of clients */
 	int next_client;	/* The next client to use */
+	int conn_count;		/* Connections per client */
+	int next_conn;		/* For assigning queries/iterators to a connection */
 	const char **hosts;	/* One for each client */
 	struct dsos_client_s *clients;
 	enum dsos_session_state_e {
@@ -310,6 +338,7 @@ struct dsos_iter_s {
 		DSOS_ITER_GLB
 	} action;
 	dsos_container_t cont;		/* The container */
+	int conn;			/* Connection index used for this iterator */
 	dsos_schema_t schema;		/* The schema for objects on this iterator */
 	sos_attr_t key_attr;		/* The attribute that is the key */
 	dsos_iter_id *handles;		/* Server specific handle */
@@ -326,6 +355,7 @@ struct dsos_query_s {
 		DSOS_QUERY_EMPTY	/* No more data */
 	} state;
 	dsos_container_t cont;		/* The container */
+	int conn;			/* Connection index used for this query */
 	dsos_query_id *handles;		/* Server specific handle */
 	int *counts;			/* Objects in tree from each client */
 	sos_schema_t schema;		/* The schema for objects on this iterator */
@@ -365,17 +395,6 @@ static inline void dsos_res_init(dsos_session_t sess, dsos_res_t *res) {
 	for (i = 0; i < res->count; i++)
 		res->res[i] = 0;
 	res->any_err = 0;
-}
-
-void submit_request(dsos_client_t client, dsos_client_request_t request)
-{
-	pthread_mutex_lock(&request->completion->lock);
-	request->completion->count += 1;
-	pthread_mutex_unlock(&request->completion->lock);
-	pthread_mutex_lock(&client->request_q_lock);
-	TAILQ_INSERT_TAIL(&client->request_q, request, r_link);
-	pthread_mutex_unlock(&client->request_q_lock);
-	sem_post(&client->request_sem);
 }
 
 LIST_HEAD(dsos_wait_list_s, dsos_client_request_s);
@@ -489,12 +508,211 @@ static void format_request_va(dsos_client_request_t request, va_list ap)
 		       sizeof(request->transaction_begin.res));
 		request->transaction_end.cont = va_arg(ap, dsos_container_t);
 		break;
+	case REQ_ITER_OBJ:
+		memset(&request->iter_obj, 0, sizeof(request->iter_obj));
+		request->iter_obj.iter = va_arg(ap, struct dsos_iter_s *);
+		request->iter_obj.action = va_arg(ap, int);
+		{
+			sos_key_t key = va_arg(ap, sos_key_t);
+			if (key) {
+				request->iter_obj.bytes.dsos_bytes_len = sos_key_len(key);
+				request->iter_obj.bytes.dsos_bytes_val = malloc(sos_key_len(key));
+				memcpy(request->iter_obj.bytes.dsos_bytes_val,
+				       sos_key_value(key), sos_key_len(key));
+			}
+		}
+		break;
 	case REQ_OBJ_CREATE:
 	case REQ_OBJ_UPDATE:
 	case REQ_OBJ_DELETE:
 		assert(0 == "unsupported");
 	}
 	return;
+}
+
+/*
+ * Choose the connection for a request. Requests whose order matters
+ * relative to each other are pinned to one connection, whose thread
+ * sends them in FIFO order:
+ * - container open, transactions and object create/update/delete
+ *   use connection 0 (a transaction end must not overtake the object
+ *   requests queued before it);
+ * - every request for a query or iterator uses that query's or
+ *   iterator's connection (QUERY_NEXT/ITER_NEXT advance server state).
+ * Everything else may use any connection.
+ */
+static int request_conn(dsos_client_request_t request)
+{
+	int conn;
+	switch (request->kind) {
+	case REQ_CONTAINER_OPEN:
+	case REQ_TRANSACTION_BEGIN:
+	case REQ_TRANSACTION_END:
+	case REQ_OBJ_CREATE:
+	case REQ_OBJ_UPDATE:
+	case REQ_OBJ_DELETE:
+		conn = 0;
+		break;
+	case REQ_QUERY_CREATE:
+		conn = request->query_create.query->conn;
+		break;
+	case REQ_QUERY_SELECT:
+		conn = request->query_select.query->conn;
+		break;
+	case REQ_QUERY_NEXT:
+		conn = request->query_next.query->conn;
+		break;
+	case REQ_QUERY_DESTROY:
+		conn = request->query_destroy.query->conn;
+		break;
+	case REQ_ITER_OBJ:
+		conn = request->iter_obj.iter->conn;
+		break;
+	default:
+		return -1;
+	}
+	return conn % request->client->conn_count;
+}
+
+/* Queue a request for its client's connection threads */
+static void queue_request(dsos_client_request_t request)
+{
+	dsos_client_t client = request->client;
+	request->conn = request_conn(request);
+	pthread_mutex_lock(&client->request_q_lock);
+	if (request->conn >= 0)
+		TAILQ_INSERT_TAIL(&client->conns[request->conn].pin_q, request, r_link);
+	else
+		TAILQ_INSERT_TAIL(&client->request_q, request, r_link);
+	/* Any thread may take an unpinned request, only one a pinned one */
+	pthread_cond_broadcast(&client->request_cond);
+	pthread_mutex_unlock(&client->request_q_lock);
+}
+
+/*
+ * An outstanding request to one or more servers, returned by
+ * submit() and consumed by req_wait().
+ */
+typedef struct dsos_req_s {
+	dsos_session_t sess;
+	dsos_request_completion_fn_t complete_fn;
+	struct dsos_completion_s completion;	/* shared by all requests */
+	struct dsos_wait_list_s wait_list;
+} *dsos_req_t;
+
+static dsos_req_t submit_va(dsos_session_t sess, uint64_t client_mask,
+			    dsos_request_completion_fn_t complete_fn,
+			    enum dsos_client_request_type_e kind, va_list ap_in)
+{
+	int client_id;
+	va_list ap;
+	dsos_client_request_t request;
+	dsos_req_t req = calloc(1, sizeof(*req));
+	if (!req)
+		return NULL;
+	req->sess = sess;
+	req->complete_fn = complete_fn;
+	pthread_mutex_init(&req->completion.lock, NULL);
+	pthread_cond_init(&req->completion.cond, NULL);
+	LIST_INIT(&req->wait_list);
+
+	for (client_id = 0; client_id < sess->client_count; client_id++) {
+		if (0 == ((1L << client_id) & client_mask))
+			continue;
+		dsos_client_t client = &sess->clients[client_id];
+
+		request = calloc(1, sizeof *request);
+		if (!request)
+			goto err_0;
+
+		request->completion = &req->completion;
+		request->client = client;
+		request->kind = kind;
+
+		va_copy(ap, ap_in);
+		format_request_va(request, ap);
+		va_end(ap);
+
+		LIST_INSERT_HEAD(&req->wait_list, request, w_link);
+		req->completion.count += 1;
+	}
+
+	/*
+	 * The count is final before any request is queued, so a
+	 * request thread can't drive it to zero early.
+	 */
+	LIST_FOREACH(request, &req->wait_list, w_link)
+		queue_request(request);
+	return req;
+ err_0:
+	while (!LIST_EMPTY(&req->wait_list)) {
+		request = LIST_FIRST(&req->wait_list);
+		LIST_REMOVE(request, w_link);
+		free(request);
+	}
+	free(req);
+	return NULL;
+}
+
+/**
+ * @brief Submit a request to DSOS servers without waiting
+ *
+ * @param sess The session handle
+ * @param client_mask A bitmask of servers to which requests will be submitted,
+ *             -1 means all servers in the session
+ * @param complete_fn Called for each server's response by req_wait()
+ * @param kind The type of the request
+ * @param ... Request dependent parameters
+ * @return The request handle, or NULL with errno set
+ */
+static dsos_req_t submit(dsos_session_t sess, uint64_t client_mask,
+			 dsos_request_completion_fn_t complete_fn,
+			 enum dsos_client_request_type_e kind, ...)
+{
+	dsos_req_t req;
+	va_list ap;
+	va_start(ap, kind);
+	req = submit_va(sess, client_mask, complete_fn, kind, ap);
+	va_end(ap);
+	if (!req)
+		errno = ENOMEM;
+	return req;
+}
+
+/* Return non-zero if every server has responded to req */
+static int req_test(dsos_req_t req)
+{
+	int done;
+	pthread_mutex_lock(&req->completion.lock);
+	done = (req->completion.count == 0);
+	pthread_mutex_unlock(&req->completion.lock);
+	return done;
+}
+
+/**
+ * @brief Wait for a submitted request, run its completion function
+ * for each server on the calling thread, and free it.
+ */
+static int req_wait(dsos_req_t req, dsos_res_t *pres)
+{
+	dsos_client_request_t request;
+
+	pthread_mutex_lock(&req->completion.lock);
+	while (req->completion.count)
+		pthread_cond_wait(&req->completion.cond, &req->completion.lock);
+	pthread_mutex_unlock(&req->completion.lock);
+
+	dsos_res_init(req->sess, pres);
+	while (!LIST_EMPTY(&req->wait_list)) {
+		request = LIST_FIRST(&req->wait_list);
+		LIST_REMOVE(request, w_link);
+		req->complete_fn(request->client, request, pres);
+		free(request);
+	}
+	pthread_mutex_destroy(&req->completion.lock);
+	pthread_cond_destroy(&req->completion.cond);
+	free(req);
+	return pres->any_err;
 }
 
 /**
@@ -514,79 +732,16 @@ int submit_wait(dsos_session_t sess, uint64_t client_mask,
 		dsos_request_completion_fn_t complete_fn, dsos_res_t *pres,
 		enum dsos_client_request_type_e kind, ...)
 {
-	int client_id;
+	dsos_req_t req;
 	va_list ap;
-	struct dsos_wait_list_s wait_list;
-	dsos_client_request_t request;
-
-	/* All clients share the same completion */
-	dsos_completion_t completion = malloc(sizeof *completion);
-	if (!completion)
+	va_start(ap, kind);
+	req = submit_va(sess, client_mask, complete_fn, kind, ap);
+	va_end(ap);
+	if (!req) {
+		dsos_res_init(sess, pres);
 		return ENOMEM;
-
-	completion->count = 0;
-	pthread_mutex_init(&completion->lock, NULL);
-	pthread_cond_init(&completion->cond, NULL);
-
-	LIST_INIT(&wait_list);
-
-	for (client_id = 0; client_id < sess->client_count; client_id++) {
-		if (0 == ((1L << client_id) & client_mask))
-			continue;
-		dsos_client_t client = &sess->clients[client_id];
-
-		request = calloc(1, sizeof *request);
-		if (!request)
-			goto err_0;
-
-		request->completion = completion;
-		request->client = client;
-		request->kind = kind;
-
-		va_start(ap, kind);
-		format_request_va(request, ap);
-		va_end(ap);
-
-		LIST_INSERT_HEAD(&wait_list, request, w_link);
-		completion->count += 1;
 	}
-
-	/*
-	 * The count is final before any request is queued, so a
-	 * request thread can't drive it to zero early.
-	 */
-	LIST_FOREACH(request, &wait_list, w_link) {
-		pthread_mutex_lock(&request->client->request_q_lock);
-		TAILQ_INSERT_TAIL(&request->client->request_q, request, r_link);
-		pthread_mutex_unlock(&request->client->request_q_lock);
-		sem_post(&request->client->request_sem);
-	}
-
-	pthread_mutex_lock(&completion->lock);
-	while (completion->count)
-		pthread_cond_wait(&completion->cond, &completion->lock);
-	pthread_mutex_unlock(&completion->lock);
-	free(completion);
-
-	int rc = 0;
-	dsos_res_init(sess, pres);
-	while (!LIST_EMPTY(&wait_list)) {
-		request = LIST_FIRST(&wait_list);
-		LIST_REMOVE(request, w_link);
-
-		complete_fn(request->client, request, pres);
-
-		free(request);
-	}
-	return pres->any_err;
- err_0:
-	free(completion);
-	while (!LIST_EMPTY(&wait_list)) {
-		request = LIST_FIRST(&wait_list);
-		LIST_REMOVE(request, w_link);
-		free(request);
-	}
-	return ENOMEM;
+	return req_wait(req, pres);
 }
 
 static void cache_sos_object(struct ods_rbt *tree, sos_obj_t obj, sos_attr_t key_attr)
@@ -620,20 +775,62 @@ static sos_obj_t sos_obj_from_entry(int client_id, sos_schema_t schema, dsos_obj
 	return obj;
 }
 
-static int send_request(dsos_client_t client, dsos_client_request_t rqst)
+/* Send an iterator positioning/advance request on conn */
+static enum clnt_stat send_iter_obj(struct dsos_conn_s *conn, dsos_client_request_t rqst)
 {
+	struct iter_obj_rqst_s *r = &rqst->iter_obj;
+	int client_id = conn->client->client_id;
+	dsos_container_id cont_id = r->iter->cont->handles[client_id];
+	dsos_iter_id iter_id = r->iter->handles[client_id];
+	enum clnt_stat rpc_err;
+
+	memset(&r->res, 0, sizeof(r->res));
+	pthread_mutex_lock(conn->lock);
+	switch (r->action) {
+	case DSOS_ITER_BEGIN:
+		rpc_err = iter_begin_1(cont_id, iter_id, &r->res, conn->clnt);
+		break;
+	case DSOS_ITER_NEXT:
+		rpc_err = iter_next_1(cont_id, iter_id, &r->res, conn->clnt);
+		break;
+	case DSOS_ITER_PREV:
+		rpc_err = iter_prev_1(cont_id, iter_id, &r->res, conn->clnt);
+		break;
+	case DSOS_ITER_END:
+		rpc_err = iter_end_1(cont_id, iter_id, &r->res, conn->clnt);
+		break;
+	case DSOS_ITER_FIND:
+		rpc_err = iter_find_1(cont_id, iter_id, r->bytes, &r->res, conn->clnt);
+		break;
+	case DSOS_ITER_GLB:
+		rpc_err = iter_find_glb_1(cont_id, iter_id, r->bytes, &r->res, conn->clnt);
+		break;
+	case DSOS_ITER_LUB:
+		rpc_err = iter_find_lub_1(cont_id, iter_id, r->bytes, &r->res, conn->clnt);
+		break;
+	default:
+		assert(NULL == "invalid iterator action");
+		rpc_err = RPC_FAILED;
+	}
+	pthread_mutex_unlock(conn->lock);
+	return rpc_err;
+}
+
+static int send_request(struct dsos_conn_s *conn, dsos_client_request_t rqst)
+{
+	dsos_client_t client = conn->client;
 	const char *op_name;
 	const char *err_msg;
 	switch (rqst->kind) {
 	case REQ_OBJ_CREATE:
 		memset(&rqst->obj_create.res, 0, sizeof(rqst->obj_create.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			obj_create_1(
 				rqst->obj_create.obj_entry,
 				&rqst->obj_create.res,
-				client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "obj_create_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -645,14 +842,14 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_TRANSACTION_BEGIN:
 		memset(&rqst->transaction_begin.res, 0, sizeof(rqst->transaction_begin.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			transaction_begin_1(
 				rqst->transaction_begin.cont->handles[client->client_id],
 				rqst->transaction_begin.timeout,
 				&rqst->transaction_begin.res,
-				client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "transaction_begin_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -664,13 +861,13 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_TRANSACTION_END:
 		memset(&rqst->transaction_end.res, 0, sizeof(rqst->transaction_end.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			transaction_end_1(
 				rqst->transaction_end.cont->handles[client->client_id],
 				&rqst->transaction_end.res,
-				client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "transaction_end_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -682,13 +879,13 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_SCHEMA_BY_NAME:
 		memset(&rqst->schema_by_name.res, 0, sizeof(rqst->schema_by_name.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			schema_find_by_name_1(rqst->schema_by_name.cont->handles[client->client_id],
 					      rqst->schema_by_name.name,
 					      &rqst->schema_by_name.res,
-					      client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+					      conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "schema_find_by_name_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -700,12 +897,12 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_SCHEMA_QUERY:
 		memset(&rqst->schema_query.res, 0, sizeof(rqst->schema_query.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			schema_query_1(rqst->schema_query.cont->handles[client->client_id],
 				       &rqst->schema_query.res,
-				       client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				       conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "schema_query_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -717,13 +914,13 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_SCHEMA_BY_UUID:
 		memset(&rqst->schema_by_uuid.res, 0, sizeof(rqst->schema_by_uuid.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			schema_find_by_uuid_1(rqst->schema_by_uuid.schema->cont->handles[client->client_id],
 					      (char *)rqst->schema_by_uuid.uuid,
 					      &rqst->schema_by_uuid.res,
-					      client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+					      conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "schema_find_by_uuid_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -735,13 +932,13 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_PART_CREATE:
 		memset(&rqst->part_create.res, 0, sizeof(rqst->part_create.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			part_create_1(rqst->part_create.cont->handles[client->client_id],
 					rqst->part_create.spec,
 					&rqst->part_create.res,
-					client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+					conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "part_create_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -753,13 +950,13 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_PART_BY_NAME:
 		memset(&rqst->part_by_name.res, 0, sizeof(rqst->part_by_name.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			part_find_by_name_1(rqst->part_by_name.cont->handles[client->client_id],
 					      rqst->part_by_name.name,
 					      &rqst->part_by_name.res,
-					      client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+					      conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "part_find_by_name_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -771,12 +968,12 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_PART_QUERY:
 		memset(&rqst->part_query.res, 0, sizeof(rqst->part_query.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			part_query_1(rqst->part_query.cont->handles[client->client_id],
 				       &rqst->part_query.res,
-				       client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				       conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "part_query_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -788,13 +985,13 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_PART_BY_UUID:
 		memset(&rqst->part_by_uuid.res, 0, sizeof(rqst->part_by_uuid.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			part_find_by_uuid_1(rqst->part_by_uuid.part->cont->handles[client->client_id],
 					      (char *)rqst->part_by_uuid.uuid,
 					      &rqst->part_by_uuid.res,
-					      client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+					      conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "part_find_by_uuid_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -806,14 +1003,14 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_QUERY_SELECT:
 		memset(&rqst->query_select.res, 0, sizeof(rqst->query_select.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			query_select_1(rqst->query_select.query->cont->handles[client->client_id],
 				       rqst->query_select.query->handles[client->client_id],
 				       rqst->query_select.sql_str,
 				       &rqst->query_select.res,
-				       client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				       conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "query_select_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -825,12 +1022,12 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_QUERY_NEXT:
 		memset(&rqst->query_next.res, 0, sizeof(rqst->query_next.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err = query_next_1(rqst->query_next.query->cont->handles[client->client_id],
 					     rqst->query_next.query->handles[client->client_id],
 					     &rqst->query_next.res,
-					     client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+					     conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "query_next_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -842,10 +1039,10 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_CONTAINER_OPEN:
 		memset(&rqst->open.res, 0, sizeof(rqst->open.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err = open_1(rqst->open.name, rqst->open.perm, rqst->open.mode,
-				       &rqst->open.res, client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				       &rqst->open.res, conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "open_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -857,13 +1054,13 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_QUERY_CREATE:
 		memset(&rqst->query_create.res, 0, sizeof(rqst->query_create.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			query_create_1(rqst->query_create.query->cont->handles[client->client_id],
 				       rqst->query_create.opts,
 				       &rqst->query_create.res,
-				       client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				       conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "query_create_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -875,13 +1072,13 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_QUERY_DESTROY:
 		memset(&rqst->query_destroy.res, 0, sizeof(rqst->query_destroy.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			query_destroy_1(rqst->query_destroy.query->cont->handles[client->client_id],
 				       rqst->query_destroy.query->handles[client->client_id],
 				       &rqst->query_destroy.res,
-				       client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				       conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "query_destroy_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -893,13 +1090,13 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_OBJ_UPDATE:
 		memset(&rqst->obj_update.res, 0, sizeof(rqst->obj_update.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			obj_update_1(
 				rqst->obj_update.obj_entry,
 				&rqst->obj_update.res,
-				client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "obj_update_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -913,13 +1110,13 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 		break;
 	case REQ_OBJ_DELETE:
 		memset(&rqst->obj_delete.res, 0, sizeof(rqst->obj_delete.res));
-		pthread_mutex_lock(&client->rpc_lock);
+		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			obj_delete_1(
 				rqst->obj_delete.obj_entry,
 				&rqst->obj_delete.res,
-				client->client);
-		pthread_mutex_unlock(&client->rpc_lock);
+				conn->clnt);
+		pthread_mutex_unlock(conn->lock);
 		op_name = "obj_delete_1";
 		if (rqst->rpc_err != RPC_SUCCESS)
 			goto rpc_err;
@@ -928,6 +1125,12 @@ static int send_request(dsos_client_t client, dsos_client_request_t rqst)
 			err_msg = "obj_delete_1() error";
 			goto op_err;
 		}
+		break;
+	case REQ_ITER_OBJ:
+		rqst->rpc_err = send_iter_obj(conn, rqst);
+		op_name = "iter_obj";
+		if (rqst->rpc_err != RPC_SUCCESS)
+			goto rpc_err;
 		break;
 	default:
 		assert(0 == "Invalid request");
@@ -1000,36 +1203,39 @@ static void complete_request(dsos_client_request_t rqst)
 	pthread_mutex_unlock(&completion->lock);
 }
 
-#define REQUEST_PROC_TIMEOUT 2	/* 2 seconds */
+/*
+ * Connection thread: send requests pinned to this connection first,
+ * then requests any connection may send.
+ */
 static void *request_proc_fn(void *arg)
 {
-	dsos_client_t client = arg;
+	struct dsos_conn_s *conn = arg;
+	dsos_client_t client = conn->client;
 	dsos_client_request_t rqst;
-	struct timespec to;
 	int rc;
-next:
-	clock_gettime(CLOCK_REALTIME, &to);
-	to.tv_sec += REQUEST_PROC_TIMEOUT;
-	rc = sem_timedwait(&client->request_sem, &to);
-	if (client->shutdown)
-		goto out;
-	if (rc && (errno == ETIMEDOUT || errno == EINTR))
-		goto next;
+
 	pthread_mutex_lock(&client->request_q_lock);
-	while (!TAILQ_EMPTY(&client->request_q)) {
-		rqst = TAILQ_FIRST(&client->request_q);
-		TAILQ_REMOVE(&client->request_q, rqst, r_link);
+	while (!client->shutdown) {
+		rqst = TAILQ_FIRST(&conn->pin_q);
+		if (rqst) {
+			TAILQ_REMOVE(&conn->pin_q, rqst, r_link);
+		} else {
+			rqst = TAILQ_FIRST(&client->request_q);
+			if (!rqst) {
+				pthread_cond_wait(&client->request_cond,
+						  &client->request_q_lock);
+				continue;
+			}
+			TAILQ_REMOVE(&client->request_q, rqst, r_link);
+		}
 		pthread_mutex_unlock(&client->request_q_lock);
-		/* send the request to the client */
-		rc = send_request(client, rqst);
+		rc = send_request(conn, rqst);
 		if (IS_RPC_ERROR(rc))
 			printf("Error %d sending RPC. Msg is '%s'\n", rc, dsos_last_errmsg());
 		complete_request(rqst);
 		pthread_mutex_lock(&client->request_q_lock);
 	}
 	pthread_mutex_unlock(&client->request_q_lock);
-	goto next;
-out:
 	return NULL;
 }
 
@@ -1068,20 +1274,62 @@ static CLIENT *dsos_clnt_create(const char *host, rpcvers_t vers)
 void dsos_session_close(dsos_session_t sess)
 {
 	dsos_client_t client;
-	int client_id;
+	int client_id, i;
 
 	for (client_id = 0; client_id < sess->client_count; client_id ++) {
 		client = &sess->clients[client_id];
+		pthread_mutex_lock(&client->request_q_lock);
 		client->shutdown = 1;
+		pthread_cond_broadcast(&client->request_cond);
+		pthread_mutex_unlock(&client->request_q_lock);
 	}
 	for (client_id = 0; client_id < sess->client_count; client_id ++) {
 		client = &sess->clients[client_id];
-		void *dontcare;
-		sem_post(&client->request_sem);
-		pthread_join(client->request_thread, &dontcare);
-		auth_destroy(client->client->cl_auth);
-		clnt_destroy(client->client);
+		for (i = 0; i < client->conn_count; i++) {
+			struct dsos_conn_s *conn = &client->conns[i];
+			void *dontcare;
+			pthread_join(conn->thread, &dontcare);
+			auth_destroy(conn->clnt->cl_auth);
+			clnt_destroy(conn->clnt);
+		}
 	}
+}
+
+/* Create a connection to the host with our auth and timeout settings */
+static CLIENT *dsos_conn_create(const char *host, rpcvers_t vers)
+{
+	struct timeval timeout = {
+		600, 0
+	};
+	CLIENT *clnt = dsos_clnt_create(host, vers);
+	if (!clnt)
+		return NULL;
+	clnt->cl_auth = authsys_create_default();
+#ifdef __not_yet__
+	char servername[MAXNETNAMELEN];
+	host2netname(servername, host, NULL);
+	clnt->cl_auth = authdes_seccreate(servername, 60, host, NULL);
+#endif
+	clnt_control(clnt, CLSET_TIMEOUT, (char *)&timeout);
+	return clnt;
+}
+
+/*
+ * Connections per server. Requests that must stay ordered share a
+ * connection (see request_conn()), so more connections let
+ * independent queries, iterators and session operations proceed in
+ * parallel. Override with DSOS_CONN_PER_SERVER.
+ */
+#define DSOS_CONN_PER_SERVER_DEFAULT 2
+static int dsos_conn_per_server(void)
+{
+	const char *s = getenv("DSOS_CONN_PER_SERVER");
+	int n = s ? atoi(s) : DSOS_CONN_PER_SERVER_DEFAULT;
+	if (n < 1)
+		n = 1;
+	if (n > 16)
+		n = 16;
+	return n;
 }
 
 dsos_session_t dsos_session_open(const char *config_file)
@@ -1135,26 +1383,16 @@ dsos_session_t dsos_session_open(const char *config_file)
 		i += 1;
 	}
 
+	session->conn_count = dsos_conn_per_server();
 	for (i = 0; i < host_count; i++) {
-		CLIENT *clnt = dsos_clnt_create(session->hosts[i], SOSVERS);
-		if (clnt == NULL) {
-			fprintf(stderr, "Error creating client %d\n", i);
-			errno = ENOTCONN;
+		int c;
+		dsos_client_t client = &session->clients[i];
+		client->conns = calloc(session->conn_count, sizeof(*client->conns));
+		if (!client->conns) {
+			errno = ENOMEM;
 			return NULL;
 		}
-		struct timeval timeout = {
-			600, 0
-		};
-		clnt->cl_auth = authsys_create_default();
-#ifdef __not_yet__
-		char servername[MAXNETNAMELEN];
-		host2netname(servername, session->hosts[i], NULL);
-		clnt->cl_auth = authdes_seccreate(servername, 60, session->hosts[i], NULL);
-#endif
-		clnt_control(clnt, CLSET_TIMEOUT, (char *)&timeout);
-		dsos_client_t client = &session->clients[i];
 		pthread_mutex_init(&client->rpc_lock, NULL);
-		client->client = clnt;
 		client->client_id = i;
 		client->host = strdup(session->hosts[i]);
 		client->shutdown = 0;
@@ -1163,16 +1401,41 @@ dsos_session_t dsos_session_open(const char *config_file)
 		client->obj_count = 0;
 		TAILQ_INIT(&client->request_q);
 		pthread_mutex_init(&client->request_q_lock, NULL);
-		sem_init(&client->request_sem, 0, 0);
+		pthread_cond_init(&client->request_cond, NULL);
 		TAILQ_INIT(&client->x_queue);
 		pthread_mutex_init(&client->x_queue_lock, NULL);
 		pthread_cond_init(&client->x_queue_cond, NULL);
-		rc = pthread_create(&client->request_thread, NULL, request_proc_fn, client);
-		if (rc)
-			return NULL;
-		char thread_name[16];
-		snprintf(thread_name, sizeof(thread_name), "client:%d", (uint8_t)i);
-		pthread_setname_np(client->request_thread, thread_name);
+		for (c = 0; c < session->conn_count; c++) {
+			struct dsos_conn_s *conn = &client->conns[c];
+			conn->client = client;
+			conn->idx = c;
+			TAILQ_INIT(&conn->pin_q);
+			conn->clnt = dsos_conn_create(session->hosts[i], SOSVERS);
+			if (conn->clnt == NULL) {
+				fprintf(stderr, "Error creating client %d connection %d\n", i, c);
+				errno = ENOTCONN;
+				return NULL;
+			}
+			if (c == 0) {
+				/* Direct callers use client->client under rpc_lock */
+				conn->lock = &client->rpc_lock;
+				client->client = conn->clnt;
+			} else {
+				pthread_mutex_init(&conn->own_lock, NULL);
+				conn->lock = &conn->own_lock;
+			}
+		}
+		client->conn_count = session->conn_count;
+		for (c = 0; c < session->conn_count; c++) {
+			struct dsos_conn_s *conn = &client->conns[c];
+			rc = pthread_create(&conn->thread, NULL, request_proc_fn, conn);
+			if (rc)
+				return NULL;
+			char thread_name[16];
+			snprintf(thread_name, sizeof(thread_name), "client:%d.%d",
+				 (uint8_t)i, (uint8_t)c);
+			pthread_setname_np(conn->thread, thread_name);
+		}
 	}
 
 	session->next_client = 0;
@@ -2081,14 +2344,12 @@ int dsos_transaction_end(dsos_container_t cont)
 	for (client_id = 0; client_id < sess->client_count; client_id++) {
 		client = &sess->clients[client_id];
 		pthread_mutex_lock(&client->x_queue_lock);
-		pthread_mutex_lock(&client->request_q_lock);
 		while (!TAILQ_EMPTY(&client->x_queue)) {
 			rqst = TAILQ_FIRST(&client->x_queue);
 			TAILQ_REMOVE(&client->x_queue, rqst, x_link);
-			TAILQ_INSERT_TAIL(&client->request_q, rqst, r_link);
-			sem_post(&client->request_sem);
+			rqst->client = client;
+			queue_request(rqst);
 		}
-		pthread_mutex_unlock(&client->request_q_lock);
 		pthread_mutex_unlock(&client->x_queue_lock);
 	}
 	/*
@@ -2426,6 +2687,7 @@ dsos_iter_t dsos_iter_create(dsos_container_t cont, dsos_schema_t schema,
 		return NULL;
 	iter->key_attr = key_attr;
 	iter->cont = cont;
+	iter->conn = __sync_fetch_and_add(&cont->sess->next_conn, 1);
 	iter->schema = schema;
 	iter->handles = calloc(cont->handle_count, sizeof(dsos_iter_id));
 	if (!iter->handles) {
@@ -2526,116 +2788,82 @@ static inline void reset_iter_obj_tree(dsos_iter_t iter)
 	reset_obj_tree(&iter->obj_tree);
 }
 
-static int iter_obj_find(dsos_iter_t iter, int client_id, sos_key_t key)
+/*
+ * Completion for REQ_ITER_OBJ: add the server's objects to the
+ * iterator's object tree. Runs on the thread that waits for the
+ * request. res->res[client_id] is ENOENT if the server returned no
+ * objects.
+ */
+static int iter_obj_complete_fn(dsos_client_t client,
+				dsos_client_request_t request,
+				dsos_res_t *res)
 {
-	dsos_container_id cont_id = iter->cont->handles[client_id];
-	dsos_iter_id iter_id = iter->handles[client_id];
-	enum clnt_stat rpc_err = 0;
-	dsos_obj_array_res obj_res;
+	struct iter_obj_rqst_s *r = &request->iter_obj;
+	dsos_iter_t iter = r->iter;
+	int client_id = client->client_id;
 	dsos_obj_entry *obj_e;
 	sos_obj_t obj;
-	int count = 0;
-	dsos_bytes bytes;
-	dsos_client_t client = &iter->cont->sess->clients[client_id];
+	int err = 0;
+	u_int count, entry_count;
 
-	bytes.dsos_bytes_len = sos_key_len(key);
-	bytes.dsos_bytes_val = malloc(bytes.dsos_bytes_len);
-	if (!bytes.dsos_bytes_val)
-		return ENOMEM;
-	memcpy(bytes.dsos_bytes_val, sos_key_value(key), bytes.dsos_bytes_len);
-	memset(&obj_res, 0, sizeof(obj_res));
-	pthread_mutex_lock(&client->rpc_lock);
-	switch (iter->action) {
-	case DSOS_ITER_FIND:
-		rpc_err = iter_find_1(cont_id, iter_id, bytes, &obj_res, client->client);
-		break;
-	case DSOS_ITER_GLB:
-		rpc_err = iter_find_glb_1(cont_id, iter_id, bytes, &obj_res, client->client);
-		break;
-	case DSOS_ITER_LUB:
-		rpc_err = iter_find_lub_1(cont_id, iter_id, bytes, &obj_res, client->client);
-		break;
-	default:
-		assert(NULL == "Invalid action for iter_obj_find");
+	if (request->rpc_err) {
+		err = RPC_ERROR(request->rpc_err);
+		goto out;
 	}
-	pthread_mutex_unlock(&client->rpc_lock);
-	if (rpc_err != RPC_SUCCESS)
-		return RPC_ERROR(rpc_err);
-	if (obj_res.error)
-		return obj_res.error;
-
-	int entry_count = obj_res.dsos_obj_array_res_u.obj_array.obj_array_len;
-	if (!entry_count)
-		return ENOENT;
-
-	/* Build the objects from the list */
+	if (r->res.error) {
+		err = r->res.error;
+		goto out;
+	}
+	entry_count = r->res.dsos_obj_array_res_u.obj_array.obj_array_len;
+	if (!entry_count) {
+		err = ENOENT;
+		goto out;
+	}
 	for (count = 0; count < entry_count; count++) {
-
-		obj_e = &obj_res.dsos_obj_array_res_u.obj_array.obj_array_val[count];
+		obj_e = &r->res.dsos_obj_array_res_u.obj_array.obj_array_val[count];
 		obj = sos_obj_from_entry(client_id, iter->schema->schema, obj_e);
-
 		pthread_mutex_lock(&iter->obj_tree_lock);
 		cache_sos_object(&iter->obj_tree, obj, iter->key_attr);
 		pthread_mutex_unlock(&iter->obj_tree_lock);
-
 		iter->counts[client_id] += 1;
 	}
+out:
+	if (!request->rpc_err)
+		xdr_free((xdrproc_t)xdr_dsos_obj_array_res, (char *)&r->res);
+	free(r->bytes.dsos_bytes_val);
+	res->res[client_id] = err;
 	return 0;
+}
+
+/*
+ * Send an iterator action to the servers in client_mask in parallel
+ * and add the results to the object tree. Returns the result for the
+ * last server in the mask (used by the single-server refill).
+ */
+static int iter_obj_fetch(dsos_iter_t iter, uint64_t client_mask,
+			  int action, sos_key_t key)
+{
+	dsos_res_t res;
+	int rc, client_id;
+	rc = submit_wait(iter->cont->sess, client_mask, iter_obj_complete_fn, &res,
+			 REQ_ITER_OBJ, iter, action, key);
+	if (rc == ENOMEM)
+		return rc;
+	rc = 0;
+	for (client_id = 0; client_id < res.count; client_id++)
+		if ((1L << client_id) & client_mask)
+			rc = res.res[client_id];
+	return rc;
+}
+
+static int iter_obj_find(dsos_iter_t iter, int client_id, sos_key_t key)
+{
+	return iter_obj_fetch(iter, 1L << client_id, iter->action, key);
 }
 
 static int iter_obj_add(dsos_iter_t iter, int client_id)
 {
-	dsos_container_id cont_id = iter->cont->handles[client_id];
-	dsos_iter_id iter_id = iter->handles[client_id];
-	enum clnt_stat rpc_err = 0;
-	dsos_obj_array_res obj_res;
-	dsos_obj_entry *obj_e;
-	int entry_count, count = 0;
-	dsos_tree_ref_t tree_ref;
-	sos_obj_t obj;
-	dsos_client_t client = &iter->cont->sess->clients[client_id];
-
-	memset(&obj_res, 0, sizeof(obj_res));
-	pthread_mutex_lock(&client->rpc_lock);
-	switch (iter->action) {
-	case DSOS_ITER_BEGIN:
-		rpc_err = iter_begin_1(cont_id, iter_id, &obj_res, client->client);
-		break;
-	case DSOS_ITER_NEXT:
-		rpc_err = iter_next_1(cont_id, iter_id, &obj_res, client->client);
-		break;
-	case DSOS_ITER_PREV:
-		rpc_err = iter_prev_1(cont_id, iter_id, &obj_res, client->client);
-		break;
-	case DSOS_ITER_END:
-		rpc_err = iter_end_1(cont_id, iter_id, &obj_res, client->client);
-		break;
-	default:
-		assert(NULL == "invalid iterator action");
-	}
-	pthread_mutex_unlock(&client->rpc_lock);
-	if (rpc_err != RPC_SUCCESS)
-		return RPC_ERROR(rpc_err);
-	if (obj_res.error)
-		return obj_res.error;
-
-	if (!obj_res.dsos_obj_array_res_u.obj_array.obj_array_len)
-		return ENOENT;
-
-	/* Build the objects from the list */
-	entry_count = obj_res.dsos_obj_array_res_u.obj_array.obj_array_len;
-	for (count = 0; count < entry_count; count++) {
-
-		obj_e = &obj_res.dsos_obj_array_res_u.obj_array.obj_array_val[count];
-		obj = sos_obj_from_entry(client_id, iter->schema->schema, obj_e);
-
-		pthread_mutex_lock(&iter->obj_tree_lock);
-		cache_sos_object(&iter->obj_tree, obj, iter->key_attr);
-		pthread_mutex_unlock(&iter->obj_tree_lock);
-
-		iter->counts[client_id] += 1;
-	}
-	return 0;
+	return iter_obj_fetch(iter, 1L << client_id, iter->action, NULL);
 }
 
 static sos_obj_t iter_obj(dsos_iter_t iter, struct ods_rbn *rbn)
@@ -2689,9 +2917,7 @@ sos_obj_t dsos_iter_begin(dsos_iter_t iter)
 	int client_id;
 	reset_iter_obj_tree(iter);
 	iter->action = DSOS_ITER_BEGIN;
-	for (client_id = 0; client_id < iter->cont->sess->client_count; client_id++) {
-		(void)iter_obj_add(iter, client_id);
-	}
+	(void)iter_obj_fetch(iter, -1, iter->action, NULL);
 	iter->action = DSOS_ITER_NEXT;
 	return iter_obj_min(iter);
 }
@@ -2701,9 +2927,7 @@ sos_obj_t dsos_iter_end(dsos_iter_t iter)
 	int client_id;
 	reset_iter_obj_tree(iter);
 	iter->action = DSOS_ITER_END;
-	for (client_id = 0; client_id < iter->cont->sess->client_count; client_id++) {
-		(void)iter_obj_add(iter, client_id);
-	}
+	(void)iter_obj_fetch(iter, -1, iter->action, NULL);
 	iter->action = DSOS_ITER_PREV;
 	return iter_obj_max(iter);
 }
@@ -2723,9 +2947,7 @@ sos_obj_t dsos_iter_find_le(dsos_iter_t iter, sos_key_t key)
 	int client_id;
 	reset_iter_obj_tree(iter);
 	iter->action = DSOS_ITER_GLB;
-	for (client_id = 0; client_id < iter->cont->sess->client_count; client_id++) {
-		(void)iter_obj_find(iter, client_id, key);
-	}
+	(void)iter_obj_fetch(iter, -1, iter->action, key);
 	iter->action = DSOS_ITER_NEXT;
 	return iter_obj_min(iter);
 }
@@ -2735,9 +2957,7 @@ sos_obj_t dsos_iter_find_ge(dsos_iter_t iter, sos_key_t key)
 	int client_id;
 	reset_iter_obj_tree(iter);
 	iter->action = DSOS_ITER_LUB;
-	for (client_id = 0; client_id < iter->cont->sess->client_count; client_id++) {
-		(void)iter_obj_find(iter, client_id, key);
-	}
+	(void)iter_obj_fetch(iter, -1, iter->action, key);
 	iter->action = DSOS_ITER_NEXT;
 	return iter_obj_min(iter);
 }
@@ -2757,9 +2977,7 @@ sos_obj_t dsos_iter_find(dsos_iter_t iter, sos_key_t key)
 	int client_id;
 	reset_iter_obj_tree(iter);
 	iter->action = DSOS_ITER_FIND;
-	for (client_id = 0; client_id < iter->cont->sess->client_count; client_id++) {
-		(void)iter_obj_find(iter, client_id, key);
-	}
+	(void)iter_obj_fetch(iter, -1, iter->action, key);
 	iter->action = DSOS_ITER_NEXT;
 	return iter_obj_min(iter);
 }
@@ -2849,6 +3067,7 @@ dsos_query_t dsos_query_create(dsos_container_t cont)
 	if (!query)
 		return NULL;
 	query->cont = cont;
+	query->conn = __sync_fetch_and_add(&cont->sess->next_conn, 1);
 	query->handles = calloc(cont->handle_count, sizeof(dsos_query_id));
 	if (!query->handles) {
 		errno = ENOMEM;
