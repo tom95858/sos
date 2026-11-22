@@ -6,7 +6,7 @@ sbin_PROGRAMS =
 bin_PROGRAMS =
 
 BUILT_SOURCES = sosapi.h sosapi_svc.c sosapi_clnt.c sosapi_xdr.c
-noinst_HEADERS = sosapi_common.h sosapi.x dsosql.h
+noinst_HEADERS = sosapi_common.h sosapi.x dsosql.h dsosd.h
 nobase_include_HEADERS = dsos.h
 
 xdr-files : FORCE
@@ -15,10 +15,12 @@ FORCE :
 
 $(BUILT_SOURCES) : sosapi.x
 
+# dsosd provides its own main in dsosd_main.c, so the service
+# dispatch code (sosapi_svc.c) is generated without one (-m).
 sosapi.h : sosapi.x xdr-files
 	rpcgen -N -M $(srcdir)/sosapi.x
-	sed "s/fprintf (stderr, \"%s\", \"svc_run returned\");//g" $(srcdir)/sosapi_svc.c > $(srcdir)/xx.c
-	mv $(srcdir)/xx.c $(srcdir)/sosapi_svc.c
+	rm -f $(srcdir)/sosapi_svc.c
+	rpcgen -N -M -m -o $(srcdir)/sosapi_svc.c $(srcdir)/sosapi.x
 
 AM_CFLAGS = -Wno-unused-variable \
 	-I$(top_srcdir)/libtirpc/tirpc \
@@ -38,7 +40,7 @@ libdsos_la_LIBADD = ../ods/src/libods.la ../sos/src/libsos.la \
 libdsos_la_CFLAGS = $(AM_CFLAGS)
 lib_LTLIBRARIES += libdsos.la
 
-dsosd_SOURCES = sosapi_server.c ../ods/src/ods_rbt.c ast.c \
+dsosd_SOURCES = dsosd_main.c sosapi_server.c ../ods/src/ods_rbt.c ast.c \
 	sosapi.h ast.h \
 	../ods/include/ods/ods_rbt.h
 dsosd_CFLAGS = $(AM_CFLAGS)

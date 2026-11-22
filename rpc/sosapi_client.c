@@ -6,6 +6,9 @@
 #include <time.h>
 #include <semaphore.h>
 #include <stdarg.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <rpc/rpc.h>
 #include "sosapi.h"
 #include "sosapi_common.h"
 #include "dsos.h"
@@ -1030,6 +1033,38 @@ out:
 	return NULL;
 }
 
+/*
+ * Create a TCP client handle for a session host entry. An entry of
+ * the form "host:port" connects directly to that port (bypassing the
+ * portmapper), which allows more than one dsosd per host (see
+ * DSOSD_PORT in dsosd_main.c).
+ */
+static CLIENT *dsos_clnt_create(const char *host, rpcvers_t vers)
+{
+	char name[256];
+	char *colon;
+	struct addrinfo hints, *ai;
+	struct sockaddr_in sin;
+	int sock = RPC_ANYSOCK;
+	CLIENT *clnt;
+
+	colon = strrchr(host, ':');
+	if (!colon)
+		return clnt_create(host, SOSDB, vers, "tcp");
+
+	snprintf(name, sizeof(name), "%.*s", (int)(colon - host), host);
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(name, NULL, &hints, &ai))
+		return NULL;
+	memcpy(&sin, ai->ai_addr, sizeof(sin));
+	freeaddrinfo(ai);
+	sin.sin_port = htons(atoi(colon + 1));
+	clnt = clnttcp_create(&sin, SOSDB, vers, &sock, 0, 0);
+	return clnt;
+}
+
 void dsos_session_close(dsos_session_t sess)
 {
 	dsos_client_t client;
@@ -1101,7 +1136,7 @@ dsos_session_t dsos_session_open(const char *config_file)
 	}
 
 	for (i = 0; i < host_count; i++) {
-		CLIENT *clnt = clnt_create(session->hosts[i], SOSDB, SOSVERS, "tcp");
+		CLIENT *clnt = dsos_clnt_create(session->hosts[i], SOSVERS);
 		if (clnt == NULL) {
 			fprintf(stderr, "Error creating client %d\n", i);
 			errno = ENOTCONN;

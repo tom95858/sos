@@ -20,6 +20,21 @@
 #include "sosapi.h"          /* Created by rpcgen */
 #include "sosapi_common.h"
 #include "ast.h"
+#include "dsosd.h"
+
+/*
+ * Weak defaults so this file can also be linked into libdsos, which
+ * does not contain dsosd_main.c.
+ */
+__attribute__((weak)) struct dsosd_conn *dsosd_conn_current(void)
+{
+	return NULL;
+}
+__attribute__((weak)) int dsosd_conn_on_close(struct dsosd_conn *conn,
+					      dsosd_conn_close_fn fn, void *arg)
+{
+	return ENOSYS;
+}
 
 static struct timespec ZERO_TIME = {
 	0, 0
@@ -373,6 +388,19 @@ static void rderr_handler(SVCXPRT *xprt, void *arg)
 	session_close(client);
 }
 
+/*
+ * Connection close callback. Holds a session reference so the
+ * session can't be freed by an explicit CLOSE before the connection
+ * goes away.
+ */
+static void conn_close_session(void *arg)
+{
+	struct dsos_session *client = arg;
+	syslog(LOG_INFO, "DSOS CLIENT DISCONNECT: client %p\n", client);
+	session_close(client);
+	put_client(client);
+}
+
 bool_t
 open_1_svc(char *path, int perm, int mode, dsos_open_res *res,  struct svc_req *req)
 {
@@ -459,9 +487,22 @@ open_1_svc(char *path, int perm, int mode, dsos_open_res *res,  struct svc_req *
 	res->error = 0;
 	res->dsos_open_res_u.cont = client->handle;
 	pthread_mutex_unlock(&client_tree_lock);
-	rderr.rderr_fn = rderr_handler;
-	rderr.rderr_arg = client;
-	SVC_CONTROL(req->rq_xprt, SVCSET_RDERRHANDLER, &rderr);
+	/*
+	 * Close the session when the connection that opened it goes
+	 * away. dsosd's connection threads support any number of
+	 * sessions per connection; otherwise fall back to the
+	 * transport's single read-error handler.
+	 */
+	struct dsosd_conn *conn = dsosd_conn_current();
+	if (conn) {
+		__sync_add_and_fetch(&client->ref_count, 1);
+		if (dsosd_conn_on_close(conn, conn_close_session, client))
+			put_client(client);
+	} else {
+		rderr.rderr_fn = rderr_handler;
+		rderr.rderr_arg = client;
+		SVC_CONTROL(req->rq_xprt, SVCSET_RDERRHANDLER, &rderr);
+	}
 	return TRUE;
 }
 

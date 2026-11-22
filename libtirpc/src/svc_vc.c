@@ -432,6 +432,20 @@ __svc_vc_dodestroy(xprt)
 
 	cd = (struct cf_conn *)xprt->xp_p1;
 
+	/*
+	 * Run the read-error handler if it hasn't run yet (e.g. the
+	 * connection died on a write error). It must run before the
+	 * fd is closed so the owner can stop using the fd before the
+	 * number can be reused by a new connection.
+	 */
+	if (!__svc_rendezvous_socket(xprt) && xprt->xp_p2) {
+		struct svc_rderrhandler *rderr =
+			(struct svc_rderrhandler *)xprt->xp_p2;
+		xprt->xp_p2 = NULL;
+		rderr->rderr_fn(xprt, rderr->rderr_arg);
+		free(rderr);
+	}
+
 	if (xprt->xp_fd != RPC_ANYFD)
 		(void)close(xprt->xp_fd);
 	if (__svc_rendezvous_socket(xprt)) {
