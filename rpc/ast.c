@@ -3530,6 +3530,9 @@ int ast_start_key(struct ast *ast, sos_key_t key)
 		if (!rbn)
 			return 0;
 		limits = container_of(rbn, struct ast_attr_limits, rbn);
+		if (!limits->min_v)
+			/* Only an upper bound (e.g. 'ts < 30'): start at the beginning */
+			return 0;
 		key = __sos_key_from_const(key, iter_attr, limits);
 		return ESRCH;
 	}

@@ -2176,6 +2176,16 @@ static int __make_query_obj_array(struct dsos_session *client, struct ast *ast,
 				char v_str[1024];
 				sos_value_init(value, result_obj, attr_e->res_attr);
 				ast_expr_eval(ast, attr_e->expr, value, &attr_type, obj);
+				/*
+				 * For a plain attribute ast_expr_eval re-points
+				 * value at obj, dropping the reference on
+				 * result_obj without releasing it. Release both
+				 * references, or every result object and its
+				 * source object leak.
+				 */
+				if (value->obj != result_obj)
+					sos_obj_put(result_obj);
+				sos_value_put(value);
 			} else {
 				sos_obj_attr_copy(result_obj, attr_e->res_attr,
 						  obj, attr_e->src_attr);
