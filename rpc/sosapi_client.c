@@ -61,6 +61,7 @@ typedef struct dsos_client_request_s {
 	LIST_ENTRY(dsos_client_request_s) w_link;	/* submit_wait list link */
 	TAILQ_ENTRY(dsos_client_request_s) r_link;	/* request_q link */
 	TAILQ_ENTRY(dsos_client_request_s) x_link;	/* x_queue link */
+	int x_window;		/* counted in client->x_inflight */
 	dsos_client_t client;
 	enum clnt_stat rpc_err;
 	dsos_completion_t completion;			/* shared between multiple requests */
@@ -189,7 +190,10 @@ typedef struct dsos_client_request_s {
 		struct obj_create_rqst_s {
 			dsos_container_id cont_id;
 			dsos_obj_entry *obj_entry;
+			u_int count;		/* objects on obj_entry */
+			size_t bytes;		/* their total size */
 			dsos_obj_create_res res;
+			dsos_obj_create2_res res2;	/* OBJ_CREATE2 (v2) */
 		} obj_create;
 
 		struct obj_update_rqst_s {
@@ -273,8 +277,10 @@ struct dsos_client_s {
 	pthread_cond_t request_cond;
 	/* Requests queued here between x_start and x_end */
 	pthread_mutex_t x_queue_lock;
-	pthread_cond_t x_queue_cond;
+	pthread_cond_t x_queue_cond;	/* signalled as x_inflight drops */
 	TAILQ_HEAD(client_x_queue_q, dsos_client_request_s) x_queue;
+	int x_inflight;		/* chunks sent before transaction end */
+	int x_err;		/* first error from a detached request */
 };
 
 struct dsos_session_s {
@@ -886,6 +892,38 @@ static enum clnt_stat send_iter_obj(struct dsos_conn_s *conn, dsos_client_reques
 	return rpc_err;
 }
 
+/*
+ * Send an object create list as an OBJ_CREATE2 array. The array
+ * entries are shallow copies of the list entries.
+ */
+static enum clnt_stat send_obj_create2(struct dsos_conn_s *conn,
+				       dsos_client_request_t rqst)
+{
+	struct obj_create_rqst_s *r = &rqst->obj_create;
+	dsos_obj_entry *obj_e;
+	dsos_obj_vec vec;
+	enum clnt_stat rpc_err;
+	u_int i = 0;
+
+	vec.dsos_obj_vec_len = 0;
+	for (obj_e = r->obj_entry; obj_e; obj_e = obj_e->next)
+		vec.dsos_obj_vec_len++;
+	vec.dsos_obj_vec_val = calloc(vec.dsos_obj_vec_len ? vec.dsos_obj_vec_len : 1,
+				      sizeof(*vec.dsos_obj_vec_val));
+	if (!vec.dsos_obj_vec_val)
+		return RPC_SYSTEMERROR;
+	for (obj_e = r->obj_entry; obj_e; obj_e = obj_e->next) {
+		vec.dsos_obj_vec_val[i] = *obj_e;
+		vec.dsos_obj_vec_val[i].next = NULL;
+		i++;
+	}
+	pthread_mutex_lock(conn->lock);
+	rpc_err = obj_create2_2(r->cont_id, vec, &r->res2, conn->clnt);
+	pthread_mutex_unlock(conn->lock);
+	free(vec.dsos_obj_vec_val);
+	return rpc_err;
+}
+
 static int send_request(struct dsos_conn_s *conn, dsos_client_request_t rqst)
 {
 	dsos_client_t client = conn->client;
@@ -894,6 +932,19 @@ static int send_request(struct dsos_conn_s *conn, dsos_client_request_t rqst)
 	switch (rqst->kind) {
 	case REQ_OBJ_CREATE:
 		memset(&rqst->obj_create.res, 0, sizeof(rqst->obj_create.res));
+		memset(&rqst->obj_create.res2, 0, sizeof(rqst->obj_create.res2));
+		if (conn->vers >= SOSVERS2) {
+			rqst->rpc_err = send_obj_create2(conn, rqst);
+			op_name = "obj_create2_2";
+			if (rqst->rpc_err != RPC_SUCCESS)
+				goto rpc_err;
+			if (rqst->obj_create.res2.error) {
+				g_last_err = rqst->obj_create.res2.error;
+				err_msg = rqst->obj_create.res2.error_msg;
+				goto op_err;
+			}
+			break;
+		}
 		pthread_mutex_lock(conn->lock);
 		rqst->rpc_err =
 			obj_create_1(
@@ -1248,6 +1299,7 @@ static void free_detached_request(dsos_client_request_t rqst)
 	case REQ_OBJ_CREATE:
 		free_obj_list(rqst->obj_create.obj_entry);
 		xdr_free((xdrproc_t)xdr_dsos_obj_create_res, (char *)&rqst->obj_create.res);
+		xdr_free((xdrproc_t)xdr_dsos_obj_create2_res, (char *)&rqst->obj_create.res2);
 		break;
 	case REQ_OBJ_UPDATE:
 		free_obj_list(rqst->obj_update.obj_entry);
@@ -1268,6 +1320,13 @@ static void complete_request(dsos_client_request_t rqst)
 {
 	dsos_completion_t completion = rqst->completion;
 	if (rqst->detached) {
+		if (rqst->x_window) {
+			dsos_client_t client = rqst->client;
+			pthread_mutex_lock(&client->x_queue_lock);
+			client->x_inflight -= 1;
+			pthread_cond_broadcast(&client->x_queue_cond);
+			pthread_mutex_unlock(&client->x_queue_lock);
+		}
 		free_detached_request(rqst);
 		return;
 	}
@@ -1311,6 +1370,9 @@ static void *request_proc_fn(void *arg)
 		rc = send_request(conn, rqst);
 		if (IS_RPC_ERROR(rc))
 			printf("Error %d sending RPC. Msg is '%s'\n", rc, dsos_last_errmsg());
+		/* Nobody waits for a detached request: dsos_transaction_end reports it */
+		if (rc && rqst->detached)
+			__sync_bool_compare_and_swap(&client->x_err, 0, rc);
 		complete_request(rqst);
 		pthread_mutex_lock(&client->request_q_lock);
 	}
@@ -2478,6 +2540,13 @@ int dsos_transaction_end(dsos_container_t cont)
 	(void)clock_gettime(CLOCK_REALTIME, &x_end);
 	for (client_id = 0; client_id < sess->client_count; client_id++) {
 		client = &sess->clients[client_id];
+		/*
+		 * TRANSACTION_END went out on connection 0 behind every
+		 * chunk sent early, so they have all been answered.
+		 */
+		int err = __sync_lock_test_and_set(&client->x_err, 0);
+		if (err && !rc)
+			rc = err;
 		client->x_end = x_end;
 		x_clear(&client->x_start);
 	}
@@ -2485,6 +2554,70 @@ int dsos_transaction_end(dsos_container_t cont)
 out:
 	pthread_mutex_unlock(&sess->lock);
 	return rc;
+}
+
+/*
+ * Pipelined inserts
+ *
+ * Object creates are queued per server between transaction begin and
+ * end. Once a server's create request holds DSOS_OBJ_CHUNK objects
+ * (default 4096) or DSOS_OBJ_CHUNK_BYTES, that server's queue is sent
+ * straight away instead of at transaction end, so the server ingests
+ * while the caller keeps producing. At most DSOS_OBJ_WINDOW chunks
+ * (default 4) per server are outstanding; dsos_obj_create() blocks
+ * when the window is full, which bounds client memory.
+ * dsos_transaction_end() sends the remainder and reports the first
+ * error from any chunk. The server commits each object as it arrives
+ * whether or not a transaction is open, so sending early changes
+ * nothing a reader can see.
+ */
+#define DSOS_OBJ_CHUNK_BYTES	(4 * 1024 * 1024)
+
+static u_int env_count(const char *name, u_int def)
+{
+	const char *s = getenv(name);
+	long v;
+	if (!s)
+		return def;
+	v = strtol(s, NULL, 0);
+	return v > 0 ? (u_int)v : def;
+}
+
+static u_int dsos_obj_chunk_count(void)
+{
+	static u_int count;
+	if (!count)
+		count = env_count("DSOS_OBJ_CHUNK", 4096);
+	return count;
+}
+
+static int dsos_obj_window(void)
+{
+	static u_int window;
+	if (!window)
+		window = env_count("DSOS_OBJ_WINDOW", 4);
+	return (int)window;
+}
+
+/*
+ * Send everything on the client's x_queue, in order, counting each
+ * request against the window. Called and returns with x_queue_lock
+ * held; waits (dropping the lock) while the window is full.
+ */
+static void x_queue_flush(dsos_client_t client)
+{
+	dsos_client_request_t rqst;
+
+	while (client->x_inflight >= dsos_obj_window())
+		pthread_cond_wait(&client->x_queue_cond, &client->x_queue_lock);
+	while (!TAILQ_EMPTY(&client->x_queue)) {
+		rqst = TAILQ_FIRST(&client->x_queue);
+		TAILQ_REMOVE(&client->x_queue, rqst, x_link);
+		rqst->client = client;
+		rqst->x_window = 1;
+		client->x_inflight += 1;
+		queue_request(rqst);
+	}
 }
 
 sos_obj_t dsos_obj_new(dsos_schema_t schema)
@@ -2556,6 +2689,8 @@ int dsos_obj_create(dsos_container_t cont, dsos_part_t part,
 	if (rqst && rqst->kind == REQ_OBJ_CREATE && rqst->obj_create.cont_id == cont_id) {
 		obj_e->next = rqst->obj_create.obj_entry;
 		rqst->obj_create.obj_entry = obj_e;
+		rqst->obj_create.count += 1;
+		rqst->obj_create.bytes += obj_sz;
 	} else {
 		dsos_completion_t completion = malloc(sizeof *completion);
 		if (!completion)
@@ -2573,10 +2708,15 @@ int dsos_obj_create(dsos_container_t cont, dsos_part_t part,
 		rqst->obj_create.cont_id = cont->handles[client_id];
 		rqst->kind = REQ_OBJ_CREATE;
 		rqst->obj_create.obj_entry = obj_e;
+		rqst->obj_create.count = 1;
+		rqst->obj_create.bytes = obj_sz;
 		rqst->detached = 1;
 		TAILQ_INSERT_TAIL(&client->x_queue, rqst, x_link);
 		client->request_count += 1.0;
 	}
+	if (rqst->obj_create.count >= dsos_obj_chunk_count()
+	    || rqst->obj_create.bytes >= DSOS_OBJ_CHUNK_BYTES)
+		x_queue_flush(client);
 	pthread_mutex_unlock(&client->x_queue_lock);
 enomem:
 	return rc;

@@ -1657,6 +1657,40 @@ bool_t obj_create_1_svc(dsos_obj_array obj_array, dsos_obj_create_res *res, stru
 	return TRUE;
 }
 
+/*
+ * SOSVERS2: create an array of objects in one container. On error,
+ * accepted says how many were created first.
+ */
+bool_t obj_create2_2_svc(dsos_container_id cont_id, dsos_obj_vec objs,
+			 dsos_obj_create2_res *res, struct svc_req *req)
+{
+	struct obj_op_ctxt ctxt = { NULL, NULL };
+	char err_msg[128];
+	u_int i;
+	int rc = 0;
+
+	if (!authenticate_request(req, __func__))
+		return FALSE;
+	memset(res, 0, sizeof(*res));
+	for (i = 0; i < objs.dsos_obj_vec_len; i++) {
+		dsos_obj_entry *obj_e = &objs.dsos_obj_vec_val[i];
+		obj_e->cont_id = cont_id;
+		rc = __obj_create(&ctxt, obj_e);
+		if (rc)
+			break;
+	}
+	obj_op_done(&ctxt);
+	res->error = rc;
+	res->accepted = i;
+	if (rc)
+		snprintf(err_msg, sizeof(err_msg),
+			 "Object create failed with error %d after %u objects", rc, i);
+	else
+		err_msg[0] = '\0';
+	res->error_msg = strdup(err_msg);
+	return TRUE;
+}
+
 bool_t obj_delete_1_svc(dsos_obj_array obj_array, int *res, struct svc_req *req)
 {
 	if (!authenticate_request(req, __func__))

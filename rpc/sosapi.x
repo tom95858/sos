@@ -237,6 +237,20 @@ union dsos_query_next2_res switch (int error) {
 	string error_msg<>;
 };
 
+/*
+ * SOSVERS2 object create: the objects travel as an array rather than
+ * a linked list (whose XDR recursion is as deep as the list is long),
+ * and the reply says how many were created before any error.
+ * Each entry's cont_id is ignored; the container is given once.
+ */
+typedef dsos_obj_entry dsos_obj_vec<>;
+
+struct dsos_obj_create2_res {
+    int error;
+    unsigned int accepted;	/* objects created before the error */
+    string error_msg<>;
+};
+
 const CONTAINER_OPS     = 100;
 const SCHEMA_OPS        = 200;
 const PARTITION_OPS     = 300;
@@ -311,5 +325,6 @@ program SOSDB {
     version SOSVERS2 {
 	/* max_count: objects per batch, 0 for the server default */
 	dsos_query_next2_res QUERY_NEXT2(dsos_container_id, dsos_query_id, unsigned int max_count) = 602;
+	dsos_obj_create2_res OBJ_CREATE2(dsos_container_id, dsos_obj_vec) = 500;
     } = 2;
 } = 40009862;
