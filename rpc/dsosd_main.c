@@ -83,6 +83,12 @@ struct dsosd_conn {
 	volatile int dead;
 	pthread_t thread;
 	struct close_cb *close_list;
+	/*
+	 * The transport's ops with xp_destroy replaced by
+	 * conn_xp_destroy, and the original destroy it chains to.
+	 */
+	struct xp_ops ops;
+	void (*orig_destroy)(SVCXPRT *);
 };
 
 static __thread struct dsosd_conn *tls_conn;
@@ -105,11 +111,21 @@ int dsosd_conn_on_close(struct dsosd_conn *conn, dsosd_conn_close_fn fn, void *a
 	return 0;
 }
 
-/* Called by libtirpc on the connection thread before the fd is closed */
-static void conn_rderr(SVCXPRT *xprt, void *arg)
+/*
+ * Destroy hook. libtirpc destroys a transport whose read or write
+ * failed from inside svc_getreq_common(), and that closes the fd. This
+ * runs first, on the connection's own thread, so the loop below stops
+ * using the fd before its number can be reused by a new connection.
+ * It also runs when this thread destroys the transport itself.
+ *
+ * The SVCXPRT and struct xp_ops are public in <rpc/svc.h>, so this
+ * works with any libtirpc and needs no library change.
+ */
+static void conn_xp_destroy(SVCXPRT *xprt)
 {
-	struct dsosd_conn *conn = arg;
+	struct dsosd_conn *conn = tls_conn;
 	conn->dead = 1;
+	conn->orig_destroy(xprt);
 }
 
 static void conn_cleanup(struct dsosd_conn *conn)
@@ -126,7 +142,6 @@ static void conn_cleanup(struct dsosd_conn *conn)
 static void *conn_proc(void *arg)
 {
 	struct dsosd_conn *conn = arg;
-	struct svc_rderrhandler rderr;
 	struct pollfd pfd;
 	int rc;
 
@@ -139,9 +154,10 @@ static void *conn_proc(void *arg)
 		conn_cleanup(conn);
 		return NULL;
 	}
-	rderr.rderr_fn = conn_rderr;
-	rderr.rderr_arg = conn;
-	SVC_CONTROL(conn->xprt, SVCSET_RDERRHANDLER, &rderr);
+	conn->ops = *conn->xprt->xp_ops;
+	conn->orig_destroy = conn->ops.xp_destroy;
+	conn->ops.xp_destroy = conn_xp_destroy;
+	conn->xprt->xp_ops = &conn->ops;
 
 	while (!conn->dead) {
 		pfd.fd = conn->fd;

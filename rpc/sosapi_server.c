@@ -391,14 +391,6 @@ static void session_close(struct dsos_session *client)
 		put_client(client);
 }
 
-static void rderr_handler(SVCXPRT *xprt, void *arg)
-{
-	struct dsos_session *client = arg;
-	syslog(LOG_INFO, "DSOS CLIENT DISCONNECT: xprt %p, client %p\n",
-		xprt, client);
-	session_close(client);
-}
-
 /*
  * Connection close callback. Holds a session reference so the
  * session can't be freed by an explicit CLOSE before the connection
@@ -421,7 +413,6 @@ open_1_svc(char *path, int perm, int mode, dsos_open_res *res,  struct svc_req *
 	char err_msg[256];
 	sos_t sos;
 	char *lpath;
-	struct svc_rderrhandler rderr;
 
 	if (!authenticate_request(req, __func__))
 		return FALSE;
@@ -500,9 +491,8 @@ open_1_svc(char *path, int perm, int mode, dsos_open_res *res,  struct svc_req *
 	pthread_mutex_unlock(&client_tree_lock);
 	/*
 	 * Close the session when the connection that opened it goes
-	 * away. dsosd's connection threads support any number of
-	 * sessions per connection; otherwise fall back to the
-	 * transport's single read-error handler.
+	 * away. A session opened without a dsosd connection (over UDP)
+	 * lives until CLOSE.
 	 */
 	struct dsosd_conn *conn = dsosd_conn_current();
 	if (conn) {
@@ -510,9 +500,8 @@ open_1_svc(char *path, int perm, int mode, dsos_open_res *res,  struct svc_req *
 		if (dsosd_conn_on_close(conn, conn_close_session, client))
 			put_client(client);
 	} else {
-		rderr.rderr_fn = rderr_handler;
-		rderr.rderr_arg = client;
-		SVC_CONTROL(req->rq_xprt, SVCSET_RDERRHANDLER, &rderr);
+		syslog(LOG_INFO, "DSOS: session %p not tied to a connection, "
+		       "it is closed only by CLOSE\n", client);
 	}
 	return TRUE;
 }
