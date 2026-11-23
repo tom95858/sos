@@ -5193,7 +5193,9 @@ cdef set_TIMESTAMP(sos_attr_t c_attr, sos_value_data_t c_data, val):
                              "The time value of a floating point "\
                              "number must be non-negative".format(val))
     elif typ == Timestamp:
-        ts = int(val.to_datetime64())
+        # Convert to ns explicitly: pandas >= 2 keeps the Timestamp's own
+        # resolution, and int() of a non-ns datetime64 is a datetime.
+        ts = int(val.to_datetime64().astype('datetime64[ns]').astype(np.int64))
         secs = ts / 1000000000L
         usecs = val.microsecond
     elif typ == np.datetime64:
