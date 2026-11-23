@@ -5,7 +5,7 @@ SUBDIRS += rpc
 if ENABLE_PYTHON
 SUBDIRS += sos/python
 endif
-
+SUBDIRS += test
 
 if ENABLE_DOC
 SUBDIRS += doc

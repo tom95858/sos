@@ -66,7 +66,7 @@ class DsosAstTest(SosTestCase):
             if type(k) == str:
                 q.select(f'select {key_name} from dsos_ast_test where {key_name} == "{k}"')
             elif type(k) == Timestamp:
-                s = int(int(k.to_datetime64())/1000000000)
+                s = k.value // 1000000000   # Timestamp.value is always ns
                 us = k.microsecond
                 q.select(f'select {key_name} from dsos_ast_test where {key_name} == "{s}.{us}"')
             else:
@@ -74,7 +74,7 @@ class DsosAstTest(SosTestCase):
             df = q.next()
             self.assertIsNotNone(df, None)
             self.assertEqual(len(df), 1)
-            self.assertEqual(df[key_name][0], k)
+            self.assertEqual(df[key_name].iloc[0], k)
 
     def __test_wrong_key_type(self, key_no):
         q = self.cont.query()

@@ -37,7 +37,8 @@ OPTION_DOC
 OPTION_DEFAULT_DISABLE([debug], [ENABLE_DEBUG])
 
 dnl --enable-asan builds everything with AddressSanitizer, for testing.
-dnl make check then runs dsosd with leak detection and fails on reports.
+dnl make check then fails on any ASan report from dsosd or the test
+dnl programs (make check DSOS_TEST_LEAKS=1 adds exit-time leak reports).
 AC_ARG_ENABLE([asan],
 	[AS_HELP_STRING([--enable-asan], [Build with AddressSanitizer (testing only) @<:@default=no@:>@])],
 	[], [enable_asan=no])
@@ -147,6 +148,7 @@ AC_CONFIG_FILES([
 		sos/src/Makefile
 		sos/python/Makefile
 		rpc/Makefile
+		test/Makefile
 		rpm/sosdb.spec
 ])
 

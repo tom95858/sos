@@ -27,8 +27,14 @@ class SosTestCase(unittest.TestCase):
 
     @classmethod
     def session(cls):
-        """Set up a D/SOS Session"""
-        cls.session = Sos.Session("test_session.cfg")
+        """Set up a D/SOS Session
+
+        Uses the session file named by DSOS_TEST_SESSION, which the
+        pytest fixtures in conftest.py point at their local dsosd
+        servers, and falls back to test_session.cfg.
+        """
+        cls.session = Sos.Session(os.environ.get("DSOS_TEST_SESSION",
+                                                 "test_session.cfg"))
 
     @classmethod
     def setUpDb(cls, db_name):
