@@ -2528,6 +2528,9 @@ static void *query_ra_proc(void *arg)
 {
 	struct query_ra_job *job;
 	struct dsos_query *query;
+	/* Otherwise it inherits the name of the dsosd:conn thread that
+	 * started the pool, and looks like a connection to monitoring. */
+	pthread_setname_np(pthread_self(), "dsosd:ra");
 	for (;;) {
 		pthread_mutex_lock(&query_ra_lock);
 		while (TAILQ_EMPTY(&query_ra_q))
