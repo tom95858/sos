@@ -209,6 +209,20 @@ sos_key_t sos_key_for_attr(sos_key_t key, sos_attr_t attr, ...)
 		}
 		break;
 	case SOS_TYPE_FLOAT:
+		/* A float argument is promoted to double by the call */
+		key = __sos_key_maybe_new(key, sizeof(float));
+		if (key) {
+			float f = (float)va_arg(ap, double);
+			sos_key_set(key, &f, sizeof(float));
+		}
+		break;
+	case SOS_TYPE_DOUBLE:
+		key = __sos_key_maybe_new(key, sizeof(double));
+		if (key) {
+			double d = va_arg(ap, double);
+			sos_key_set(key, &d, sizeof(double));
+		}
+		break;
 	case SOS_TYPE_UINT32:
 	case SOS_TYPE_INT32:
 		key = __sos_key_maybe_new(key, sizeof(uint32_t));
@@ -224,7 +238,6 @@ sos_key_t sos_key_for_attr(sos_key_t key, sos_attr_t attr, ...)
 			sos_key_set(key, &ts, sizeof(ts));
 		}
 		break;
-	case SOS_TYPE_DOUBLE:
 	case SOS_TYPE_INT64:
 	case SOS_TYPE_UINT64:
 		key = __sos_key_maybe_new(key, sizeof(uint64_t));
