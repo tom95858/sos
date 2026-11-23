@@ -1040,7 +1040,7 @@ cache_part(struct dsos_session *client, sos_part_t part)
 
 static const char *perm_mask_to_str(uint32_t mask)
 {
-	static char s_[16];
+	static __thread char s_[16];
 	char *s;
 	static struct xlat_perm_s {
 		 int bit;

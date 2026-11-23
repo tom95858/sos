@@ -621,13 +621,15 @@ static void ast_enomem(struct ast *ast, int pos)
 }
 
 /*
- * The 'token_str' pointer returned points to static storage. The user
- * should strdup this token if it is to be stored.
+ * The 'token_str' pointer returned points to per-thread static storage,
+ * valid until the next ast_lex() call on the same thread. The user
+ * should strdup this token if it is to be stored. It must be per-thread
+ * because dsosd parses the queries of different connections at once.
  */
 enum ast_token_e ast_lex(struct ast *ast, const char *expr, int *ppos,
 			 char **token_val)
 {
-	static char token_str[1024];
+	static __thread char token_str[1024];
 	const char *s = &expr[*ppos];
 	int is_name = 0;
 	int rc;
@@ -1579,8 +1581,18 @@ static int update_attr_limits(struct ast *ast, struct ast_term *attr_term,
 		case SOS_TYPE_STRING:
 			/* Expecting secs,usecs */
 			{
-				char *s = strtok(value_term->value->data->array.data.char_, ":.");
-				char *u = strtok(NULL, ":.");
+				/*
+				 * The string is not NUL terminated, and the
+				 * timestamp is stored over it, so parse a copy.
+				 */
+				char buf[64], *save, *s, *u;
+				size_t len = value_term->value->data->array.count;
+				if (len >= sizeof(buf))
+					goto type_err;
+				memcpy(buf, value_term->value->data->array.data.char_, len);
+				buf[len] = '\0';
+				s = strtok_r(buf, ":.", &save);
+				u = strtok_r(NULL, ":.", &save);
 				if (!s || !u)
 					goto type_err;
 				value_term->value->type = SOS_TYPE_TIMESTAMP;
