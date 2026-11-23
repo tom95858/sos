@@ -3454,15 +3454,34 @@ sos_obj_t dsos_iter_prev(dsos_iter_t iter)
 	return iter_obj_next(iter);
 }
 
+/*
+ * Each server positions at its own greatest key <= key and returns
+ * that object first, followed by larger ones. All of the per-server
+ * GLBs are <= key and everything after them is > key, so the first
+ * objects the ascending merge emits are exactly those GLBs, smallest
+ * first. The answer is the last of them, the largest; the others are
+ * smaller than it and are dropped so that next continues from it.
+ */
 sos_obj_t dsos_iter_find_le(dsos_iter_t iter, sos_key_t key)
 {
-	int client_id;
+	int client_id, found = 0;
+	sos_obj_t obj = NULL;
 	reset_iter_obj_tree(iter);
 	iter->merge.desc = 0;
 	iter->action = DSOS_ITER_GLB;
 	(void)iter_obj_fetch(iter, -1, iter->action, key);
 	iter->action = DSOS_ITER_NEXT;
-	return iter_obj_next(iter);
+	for (client_id = 0; client_id < iter->cont->sess->client_count; client_id++)
+		if (iter->fetch[client_id].count)
+			found++;
+	while (found--) {
+		if (obj)
+			sos_obj_put(obj);
+		obj = iter_obj_next(iter);
+		if (!obj)
+			break;
+	}
+	return obj;
 }
 
 sos_obj_t dsos_iter_find_ge(dsos_iter_t iter, sos_key_t key)
