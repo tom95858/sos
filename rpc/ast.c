@@ -15,6 +15,16 @@
 #include "ods_idx_priv.h"
 #include "ast.h"
 
+/*
+ * ASan cannot run code loaded with RTLD_DEEPBIND (it refuses the
+ * dlopen), so --enable-asan builds load the index plugins without it.
+ */
+#if defined(__SANITIZE_ADDRESS__)
+#define PLUGIN_DLOPEN_FLAGS	RTLD_LAZY
+#else
+#define PLUGIN_DLOPEN_FLAGS	(RTLD_LAZY | RTLD_DEEPBIND)
+#endif
+
 static void *load_library(const char *library, const char *pfx, const char *sym)
 {
 	char *errstr;
@@ -22,7 +32,7 @@ static void *load_library(const char *library, const char *pfx, const char *sym)
 	void *p = NULL;
 
 	sprintf(libpath, "lib%s_%s.so", pfx, library);
-	void *d = dlopen(libpath, RTLD_LAZY | RTLD_DEEPBIND);
+	void *d = dlopen(libpath, PLUGIN_DLOPEN_FLAGS);
 	if (!d) {
 		/* The library doesn't exist */
 		printf("dlopen: %s\n", dlerror());

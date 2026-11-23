@@ -40,16 +40,16 @@ libdsos_la_LIBADD = ../ods/src/libods.la ../sos/src/libsos.la \
 libdsos_la_CFLAGS = $(AM_CFLAGS)
 lib_LTLIBRARIES += libdsos.la
 
-dsosd_SOURCES = dsosd_main.c sosapi_server.c ../ods/src/ods_rbt.c ast.c \
-	sosapi.h ast.h \
-	../ods/include/ods/ods_rbt.h
+# The server code, the AST and ods_rbt come from libdsos. Compiling
+# them into the programs again gave each program two copies of their
+# globals (e.g. two client_tree_locks), which ASan reports as an ODR
+# violation.
+dsosd_SOURCES = dsosd_main.c sosapi.h ast.h
 dsosd_CFLAGS = $(AM_CFLAGS)
 dsosd_LDADD = ../sos/src/libsos.la libdsos.la -lpthread -luuid -lm $(TIRPC_LIBS) -ljansson
 bin_PROGRAMS += dsosd
 
-dsosql_SOURCES = dsosql.c dsosql_commands.c \
-	ast.c ast.h \
-	../ods/src/ods_rbt.c ../ods/include/ods/ods_rbt.h
+dsosql_SOURCES = dsosql.c dsosql_commands.c ast.h
 
 dsosql_CFLAGS = $(AM_CFLAGS) $(READLINE_CFLAGS)
 dsosql_LDADD = ../sos/src/libsos.la libdsos.la -lpthread -luuid $(READLINE_LIBS) -lm -ljansson
