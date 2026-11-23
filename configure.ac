@@ -35,6 +35,19 @@ dnl this will add document options. Please see m4/options.m4.
 OPTION_DOC
 
 OPTION_DEFAULT_DISABLE([debug], [ENABLE_DEBUG])
+
+dnl --enable-asan builds everything with AddressSanitizer, for testing.
+dnl make check then runs dsosd with leak detection and fails on reports.
+AC_ARG_ENABLE([asan],
+	[AS_HELP_STRING([--enable-asan], [Build with AddressSanitizer (testing only) @<:@default=no@:>@])],
+	[], [enable_asan=no])
+if test "x$enable_asan" = xyes; then
+	CFLAGS="$CFLAGS -fsanitize=address -fno-omit-frame-pointer"
+	LDFLAGS="$LDFLAGS -fsanitize=address"
+	ASAN_LIB=`$CC -print-file-name=libasan.so`
+	AC_SUBST([ASAN_LIB])
+fi
+AM_CONDITIONAL([ENABLE_ASAN], [test "x$enable_asan" = xyes])
 OPTION_DEFAULT_ENABLE([python], [ENABLE_PYTHON])
 if test -z "$ENABLE_PYTHON_TRUE"; then
 	dnl check for python interpreter

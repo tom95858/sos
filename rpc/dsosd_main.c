@@ -226,8 +226,16 @@ static int tcp_listen_socket(int port)
 	return fd;
 }
 
+static volatile sig_atomic_t stop_requested;
+static void stop_handler(int sig)
+{
+	stop_requested = 1;
+}
+
 int main(int argc, char **argv)
 {
+	struct sigaction sa;
+	sigset_t stop_set, run_mask;
 	SVCXPRT *udp, *tcp;
 	struct pollfd pfd[2];
 	const char *port_str = getenv("DSOSD_PORT");
@@ -236,6 +244,21 @@ int main(int argc, char **argv)
 	int rc, i;
 
 	signal(SIGPIPE, SIG_IGN);
+
+	/*
+	 * SIGTERM and SIGINT stop dsosd with a normal exit, so atexit
+	 * handlers (e.g. AddressSanitizer's leak check) run. They are
+	 * blocked in every thread and only delivered to this one while
+	 * it waits in ppoll(); threads created later inherit the mask.
+	 */
+	sigemptyset(&stop_set);
+	sigaddset(&stop_set, SIGTERM);
+	sigaddset(&stop_set, SIGINT);
+	pthread_sigmask(SIG_BLOCK, &stop_set, &run_mask);
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = stop_handler;
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
 
 	if (port) {
 		tcp_fd = tcp_listen_socket(port);
@@ -300,7 +323,9 @@ int main(int argc, char **argv)
 			pfd[nfds].events = POLLIN;
 			nfds++;
 		}
-		rc = poll(pfd, nfds, -1);
+		rc = ppoll(pfd, nfds, NULL, &run_mask);
+		if (stop_requested)
+			exit(0);
 		if (rc < 0) {
 			if (errno == EINTR)
 				continue;
