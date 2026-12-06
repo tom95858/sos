@@ -748,16 +748,6 @@ static dsos_req_t submit(dsos_session_t sess, uint64_t client_mask,
 	return req;
 }
 
-/* Return non-zero if every server has responded to req */
-static int req_test(dsos_req_t req)
-{
-	int done;
-	pthread_mutex_lock(&req->completion.lock);
-	done = (req->completion.count == 0);
-	pthread_mutex_unlock(&req->completion.lock);
-	return done;
-}
-
 /**
  * @brief Wait for a submitted request, run its completion function
  * for each server on the calling thread, and free it.
@@ -3681,6 +3671,9 @@ void dsos_query_destroy(dsos_query_t query)
 	merge_reset(&query->merge);
 	rc = submit_wait(query->cont->sess, -1, query_destroy_complete_fn, &res,
 			 REQ_QUERY_DESTROY, query);
+	if (rc)
+		fprintf(stderr, "%s: submit_wait failed with error code %d\n",
+			__func__, rc);
 	merge_free(&query->merge);
 	sos_schema_free(query->schema);
 	free(query->handles);
