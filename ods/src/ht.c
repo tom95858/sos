@@ -125,33 +125,39 @@ static void print_info(ods_idx_t idx, FILE *fp)
 	free(counts);
 }
 
-#ifdef HT_DEBUG
-static void verify_node(ht_t t, ods_obj_t node)
+#if 1
+int verify = 0;
+static int ht_verify(ht_t t)
 {
-	int i, j;
-	ods_obj_t rec;
-	ods_ref_t rec_ref;
-	if (!node)
-	    return;
-	assert(NODE(node)->count <= t->udata->order);
-	for (i = 0; i < NODE(node)->count; i++) {
-		if (NODE(node)->is_leaf) {
-			for (j = i + 1; j < NODE(node)->count; j++) {
-				assert(L_ENT(node,i).head_ref != L_ENT(node,j).head_ref);
-				assert(L_ENT(node,i).tail_ref != L_ENT(node,j).tail_ref);
-			}
-			assert(L_ENT(node,i).head_ref && L_ENT(node,i).tail_ref);
-			rec_ref = L_ENT(node, i).head_ref;
-			rec = ods_ref_as_obj(t->ods, rec_ref);
-			assert(REC(rec)->next_ref != rec_ref);
-			assert(REC(rec)->prev_ref != rec_ref);
-			ods_obj_put(rec);
-		} else {
-			assert(N_ENT(node,i).node_ref);
-			if (i)
-				assert(N_ENT(node,i).node_ref != N_ENT(node,i-1).node_ref);
-		}
-	}
+       int rc = 0;
+       int bkt;
+       int64_t c;
+       ods_key_t entry_key;
+       ods_obj_t ent;
+       ods_ref_t ref;
+       ht_tbl_t ht = t->htable;
+
+       for (bkt = 0; bkt <= t->udata->max_bkt; bkt++) {
+               for (ref = ht->table[bkt].head_ref; ref; ) {
+                       ent = ods_ref_as_obj(t->ods, ref);
+                       if (!HENT(ent)->key_ref) {
+                               rc = -bkt;
+                               printf("Bucket %d ref %p is "
+                                      "missing a key.\n",
+                                      bkt, ref);
+                               assert(0);
+                               ods_obj_put(ent);
+                               goto out;
+                       }
+                       entry_key = ods_ref_as_obj(t->ods, HENT(ent)->key_ref);
+                       assert(entry_key);
+                       ods_obj_put(entry_key);
+                       ref = HENT(ent)->next_ref;
+                       ods_obj_put(ent);
+               }
+       }
+ out:
+       return rc;
 }
 #endif
 
@@ -283,7 +289,6 @@ static ods_obj_t find_entry(ht_t t, ods_key_t key, int64_t *p_bkt)
 	if (!ht->table[bkt].head_ref)
 		return NULL;
 	/* Search the bucket list for a match */
-	ref = ht->table[bkt].head_ref;
 	for (ref = ht->table[bkt].head_ref; ref; ) {
 		ent = ods_ref_as_obj(t->ods, ref);
 		entry_key = ods_ref_as_obj(t->ods, HENT(ent)->key_ref);

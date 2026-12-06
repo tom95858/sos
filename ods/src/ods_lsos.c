@@ -36,36 +36,35 @@
 #include "ods_priv.h"
 #include "ods_log.h"
 #include "ods_lsos.h"
-#define ODS_OBJ_SUFFIX		".DAT"
-#define ODS_PGTBL_SUFFIX	ODS_BE_SUFFIX
-#define ODS_COMMIT_BUFLEN (128 * 1024)
-#define ODS_PAGE_DIRTY	1
-#define ODS_PAGE_CLEAN	2
-#define LSOS_DEFAULT_MAP_SIZE (1024 * 1024)
+#define LSOS_OBJ_SUFFIX		".DAT"
+#define LSOS_PGTBL_SUFFIX	ODS_BE_SUFFIX
+#define LSOS_PAGE_DIRTY	1
+#define LSOS_PAGE_CLEAN	2
+/* Objects cannot be allocated that greater than the map size */
+#define LSOS_DEF_MAP_SZ (1024 * 1024)
+#define LSOS_COMMIT_BUFLEN (1024 * 1024)
 
-static void read_map_pages(ods_map_t map);
+static void read_map_pages(lsos_map_t map);
 static size_t ref_size(ods_lsos_t ods, ods_ref_t ref);
 static void free_ref(ods_lsos_t ods, ods_ref_t ref);
-static ods_map_t map_new(ods_lsos_t ods, loff_t loff, uint64_t *ref_sz);
-static ods_pgt_t pgt_map(ods_lsos_t ods);
+static lsos_map_t map_new(ods_lsos_t ods, loff_t loff, uint64_t *ref_sz);
+static lsos_pgt_t pgt_map(ods_lsos_t ods);
 static void pgt_unmap(ods_lsos_t ods);
 static int ref_valid(ods_lsos_t ods, ods_ref_t ref);
 static void free_pages(ods_lsos_t ods, uint64_t pg_no);
-static inline void map_put(ods_map_t map);
+static inline void map_put(lsos_map_t map);
 static void __lock_init(ods_lock_t *lock);
-static int __pgt_lock(ods_lsos_t ods);
-static void __pgt_unlock(ods_lsos_t ods);
 typedef void* (*ods_alloc_t)(size_t sz);
 typedef void (*ods_free_t)(void *ptr);
 static ods_alloc_t __alloc_fn = malloc;
 static ods_free_t __free_fn = free;
-static void __lsos_update(ods_map_t map, ods_ref_t ref, size_t len);
+static void __lsos_update(lsos_map_t map, ods_ref_t ref, size_t len);
 static uint64_t ods_lsos_flush_data(ods_t ods_, int keep_time);
-static void commit_map_pages(ods_map_t map);
+static void commit_map_pages(lsos_map_t map);
 static void __active_map_info(ods_lsos_t ods, FILE *fp);
+static void lsos_commit_no_lock(ods_lsos_t ods, int flags);
 
 extern int __ods_debug;
-#define LSOS_DEF_MAP_SZ	(1024 * 1024)
 
 static inline uint64_t compute_elapsed(struct timespec start, struct timespec end)
 {
@@ -118,9 +117,9 @@ static inline void reset_bit(uint64_t *bits, int bit)
 	bits[word] &= ~(1L << bit);
 }
 
-static ods_pgt_t pgt_get(ods_lsos_t ods)
+static lsos_pgt_t pgt_get(ods_lsos_t ods)
 {
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	/* Get and/or refresh the page table */
 	pgt = ods->pg_table;
 	if (pgt->pg_gen != ods->pg_gen) {
@@ -135,7 +134,7 @@ static inline uint64_t page_count(size_t sz)
 	return (sz + (ODS_PAGE_SIZE-1)) >> ODS_PAGE_SHIFT;
 }
 
-static inline ods_map_t map_get(ods_map_t map)
+static inline lsos_map_t map_get(lsos_map_t map)
 {
 	if (__builtin_expect(!!(map), 1)) {
 		assert(map->refcount >= 1);
@@ -163,20 +162,20 @@ static inline size_t bkt_to_size(int bkt)
 
 static int init_pgtbl(int pg_fd)
 {
-	static struct ods_pgt_s pgt;
+	static struct lsos_pgt_s pgt;
 	size_t min_sz;
 	int rc, i;
 	struct ods_pg_s pge;
 	int count;
 
 	count = ODS_OBJ_MIN_SZ >> ODS_PAGE_SHIFT;
-	min_sz = (count * sizeof(struct ods_pg_s)) + sizeof(struct ods_pgt_s);
+	min_sz = (count * sizeof(struct ods_pg_s)) + sizeof(struct lsos_pgt_s);
 	rc = ftruncate(pg_fd, min_sz);
 	if (rc)
 		return -1;
 
 	memset(&pgt, 0, sizeof pgt);
-	memcpy(pgt.base.be_signature, ODS_PGT_SIGNATURE, sizeof(pgt.base.be_signature));
+	memcpy(pgt.base.be_signature, LSOS_PGT_SIGNATURE, sizeof(pgt.base.be_signature));
 	pgt.base.be_vers.major = ODS_VER_MAJOR;
 	pgt.base.be_vers.minor = ODS_VER_MINOR;
 	pgt.base.be_vers.fix = ODS_VER_FIX;
@@ -195,7 +194,6 @@ static int init_pgtbl(int pg_fd)
 	pthread_mutexattr_t attr;
 	pthread_mutexattr_init(&attr);
 	pthread_mutexattr_setpshared(&attr, 1);
-	pthread_mutex_init(&pgt.pgt_lock.mutex, &attr);
 	for (i = 0; i < ODS_LOCK_CNT; i++)
 		__lock_init(&pgt.lck_tbl[i]);
 
@@ -238,19 +236,16 @@ static int init_pgtbl(int pg_fd)
 static struct ods_version_s ods_lsos_version(ods_t ods_)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	struct ods_version_s ver = { 0, 0, 0, "........................................" };
 
 	__ods_lock(ods_);
-	__pgt_lock(ods);
 	pgt = pgt_get(ods);
 	if (!pgt)
 		goto out;
-	__pgt_unlock(ods);
 	__ods_unlock(ods_);
 	return pgt->base.be_vers;
  out:
-	__pgt_unlock(ods);
 	__ods_unlock(ods_);
 	return ver;
 }
@@ -290,7 +285,7 @@ int ods_lsos_lock(ods_t ods_, int lock_id, struct timespec *wait)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
 	ods_lock_t *lock;
-	ods_pgt_t pgt = ods->lck_table;
+	lsos_pgt_t pgt = ods->lck_table;
 	assert(pgt);
 
 	if (lock_id < 0 || lock_id >= ODS_LOCK_CNT)
@@ -304,7 +299,7 @@ void ods_lsos_unlock(ods_t ods_, int lock_id)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
 	ods_lock_t *lock;
-	ods_pgt_t pgt = ods->lck_table;
+	lsos_pgt_t pgt = ods->lck_table;
 	assert(pgt);
 
 	if (lock_id < 0 || lock_id >= ODS_LOCK_CNT)
@@ -312,20 +307,6 @@ void ods_lsos_unlock(ods_t ods_, int lock_id)
 
 	lock = &pgt->lck_tbl[lock_id];
 	__release_lock(lock);
-}
-
-static int __pgt_lock(ods_lsos_t ods)
-{
-	ods_pgt_t pgt = ods->lck_table;
-	assert(pgt);
-	return __take_lock(&pgt->pgt_lock, NULL);
-}
-
-static void __pgt_unlock(ods_lsos_t ods)
-{
-	ods_pgt_t pgt = ods->lck_table;
-	assert(pgt);
-	return __release_lock(&pgt->pgt_lock);
 }
 
 static int64_t map_page_cmp(void *akey, const void *bkey, void *arg)
@@ -344,44 +325,73 @@ static int match_count;
 static int count_matches(struct ods_rbn *rbn, void *arg, int l)
 {
 	uint64_t loff = *(uint64_t *)arg;
-	ods_map_t map = container_of(rbn, struct ods_map_s, rbn);
+	lsos_map_t map = container_of(rbn, struct lsos_map_s, rbn);
 	if (loff >= map->map.off && loff < map->map.off + map->map.len)
 		match_count += 1;
 	return 0;
 }
 #endif
+
+static void lsos_map_print(ods_lsos_t ods)
+{
+	struct ods_rbn *rbn;
+	ODS_RBT_FOREACH(rbn, &ods->map_tree) {
+		lsos_map_t map = container_of(rbn, struct lsos_map_s, rbn);
+		printf("off %lx len %lx\n", map->map.off, map->map.len);
+	}
+}
+
 /*
  * The loff parameter specifies the offset in the file the map must
  * include.
  *
  * The ref_sz parameter returns the size of the object to which loff
- * refers. If the object size is greater than ods->obj_map_sz, it will
- * be used for the map size rounded up to the next ODS_PAGE_SZ
- * boundary.
+ * refers.
  *
  * Map design constraints:
  *
  * - Cannot overlap, i.e. no two maps in the tree may cover the same
  *   address.
  *
- * - Must begin on an ODS_PAGE_SZ boundary
+ * - Must begin on an LSOS_MAP_SZ boundary.
+ *
+ * - For allocations larger than LSOS_MAP_SZ, the map size is rounded up to
+ *   the next LSOS_MAP_SZ boundary.
  *
  * - Maps may be different sizes, but they must all be an integral
- *   multiple of ODS_PAGE_SZ
+ *   multiple of LSOS_PAGE_SZ
  *
+ * +---------------+
+ * | LSOS_MAP_SZ   |
+ * |               |
+ * +---------------+
+ * | LSOS_MAP_SZ   |
+ * |       X       |
+ * |       4       |
+ * +---------------+
+ * | LSOS_MAP_SZ   |
+ * |               |
+ * +---------------+
+ * | LSOS_MAP_SZ   |
+ * |               |
+ * +---------------+
+ * S               S
+ * S    . . .      S
+ * +---------------+
  */
-static ods_map_t map_new(ods_lsos_t ods, loff_t loff, uint64_t *ref_sz)
+static lsos_map_t map_new(ods_lsos_t ods, loff_t loff, uint64_t *ref_sz)
 {
 	char map_path[PATH_MAX];
 	uint64_t *obj_map;
 	struct ods_rbn *rbn;
 	struct map_key_s key;
-	ods_map_t map;
+	lsos_map_t map;
 	uint64_t map_off;
 	uint64_t map_len;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	uint64_t sz;
-	int split = 0;
+	int rc;
+	int sfd;
 
 	/* Opportunistically check if last map will work */
 	__ods_lock(&ods->base);
@@ -397,23 +407,22 @@ static ods_map_t map_new(ods_lsos_t ods, loff_t loff, uint64_t *ref_sz)
 	if (map
 	    && (loff >= map->map.off)
 	    && ((map->map.off + map->map.len) >= (loff + sz))) {
-		__pgt_unlock(ods);
 		__ods_unlock(&ods->base);
 		return map;
 	} else if (map) {
 		map_put(map);
 	}
 
-	/* Find the largest map that will support loff */
+	/* Find the map that contains the address */
 	key.off = loff;
 	key.len = 0xffffffff;
 	rbn = ods_rbt_find_glb(&ods->map_tree, &key);
 	if (rbn) {
-		map = container_of(rbn, struct ods_map_s, rbn);
+		map = container_of(rbn, struct lsos_map_s, rbn);
 		/* If object fits in the map, use it */
 		if (loff >= map->map.off
 		    && (map->map.off + map->map.len) >= (loff + sz)) {
-			ods_map_t last_map = ods->last_map;
+			lsos_map_t last_map = ods->last_map;
 			map->last_used = time(NULL);
 			if (__sync_bool_compare_and_swap(&ods->last_map, last_map, map)) {
 				/* We replaced the last_map, drop the ODS ref on it */
@@ -423,50 +432,48 @@ static ods_map_t map_new(ods_lsos_t ods, loff_t loff, uint64_t *ref_sz)
 			}
 			goto out;
 		}
-		/*
-		 * See if this object starts inside this map. If so,
-		 * the object is large, and spans two maps. Truncate
-		 * this map and create a new one starting at loff.
-		 */
 		if (loff >= map->map.off && loff < (map->map.off + map->map.len)) {
-			assert((loff & ~ODS_PAGE_MASK) == 0);
-			ods_rbt_del(&ods->map_tree, &map->rbn);
-			map->map.len = loff;
-			split = 1;
-			ods_rbn_init(&map->rbn, &map->map);
-			ods_rbt_ins(&ods->map_tree, &map->rbn);
+			/* The object is in this map, but the map is too
+			 * small. Truncate this map to the page before loff. Because
+			 * loff extends past the end of this map, there should be no
+			 * active references that refer to anything past loff.
+			 */
+			ods_rbt_del(&ods->map_tree, rbn);
+			map->map.len = loff - map->map.off;
+			ods_rbt_ins(&ods->map_tree, rbn);
 		}
-		/* Object not in any map, create a new one */
-	}
-	if (sz > ods->obj_map_sz)
-		ods->obj_map_sz = ODS_ALIGN(sz + ods->obj_map_sz - 1, ods->obj_map_sz);
-	if (split) {
-		/* Make the new map the obj_map_sz + obj_map_sz - the map->map.len.
-		 * This will ensure that the newly created map ends up aligned on a
-		 * an obj_map_sz boundary.
-		 */
-		map_off = map->map.off + map->map.len;
-		map_len = ods->obj_map_sz + (ods->obj_map_sz - map->map.len);
 	} else {
-		map_off = ODS_ALIGN(loff,  ods->obj_map_sz);
-		map_len = ods->obj_map_sz;
+		/* There is no map with a lower address than loff. So round down to map size. */
+		map_off = ODS_ALIGN(loff, LSOS_MAP_SZ);
+		sz += loff - map_off;
 	}
-	int rc = snprintf(map_path, sizeof(map_path), "%s-%016lx-%016lx",
-			  ods->base.path, map_off, map_len);
+	map_len = ods->obj_map_sz;
+	map_off = ODS_ALIGN(loff, ODS_PAGE_SIZE);
+	if (sz > map_len) {
+		/*  This object is greater than the default map size. It gets
+		 *  it's own map */
+		map_len = ODS_ALIGN(sz + ODS_PAGE_SIZE - 1, ODS_PAGE_SIZE);
+	}
+	rc = snprintf(map_path, sizeof(map_path), "%s-%016lx-%016lx",
+		      ods->base.path, map_off, map_len);
 	assert(rc < sizeof(map_path));
 	for (rc = 1; rc < strlen(map_path); rc++) {
 		if (map_path[rc] == '/')
 			map_path[rc] = '_';
 	}
-	int sfd = shm_open(map_path, O_RDWR | O_CREAT, 0666);
+	sfd = shm_open(map_path, O_RDWR | O_CREAT, 0666);
 	if (sfd < 0) {
-		ods_lerror("Error %d creating shared memory segment '%s'\n", errno, map_path);
+		ods_lerror("Error %d creating shared memory segment '%s'\n",
+			   errno, map_path);
 		goto err_1;
 	}
-	/*
-	 * The map has a 64b generation number at the front. This is why
-	 * the map size in incremented by 8B.
-	 */
+	rc = ftruncate(sfd, map_len + sizeof(uint64_t));
+	if (rc) {
+		ods_lerror("Error %d setting map size to %ld",
+			   errno, map_len);
+		close(sfd);
+		goto err_1;
+	}
 	obj_map = mmap(0, map_len + sizeof(uint64_t),
 		       PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
 	if (obj_map == (uint64_t *)MAP_FAILED) {
@@ -475,13 +482,7 @@ static ods_map_t map_new(ods_lsos_t ods, loff_t loff, uint64_t *ref_sz)
 		ods_info(&ods->base, __ods_log_fp, ODS_INFO_ALL);
 		goto err_1;
 	}
-	rc = ftruncate(sfd, map_len + sizeof(uint64_t));
 	close(sfd);	/* Close the shm file descriptor */
-	if (rc) {
-		ods_lerror("Error %d setting map size to %ld",
-			errno, map_len + sizeof(uint64_t));
-		goto err_2;
-	}
 	map = calloc(1, sizeof *map + (map_len >> ODS_PAGE_SHIFT) * sizeof(struct ods_rbn));
 	if (!map) {
 		ods_lerror("Memory allocation failure of %d bytes\n",
@@ -496,15 +497,22 @@ static ods_map_t map_new(ods_lsos_t ods, loff_t loff, uint64_t *ref_sz)
 	map->data = (unsigned char *)(obj_map + 1);
 	map->last_used = time(NULL);
 	ods_rbt_init(&map->pg_tree, map_page_cmp, NULL);
-	int pg;
+
 	/*
 	 * Use the rbn->left to create a free list of RBN
 	 * to track dirty pages in the map
 	 */
+	int pg;
 	for (pg = 1; pg < map_len >> ODS_PAGE_SHIFT; pg++)
 		map->pg_rbn[pg].left = &map->pg_rbn[pg-1];
 	map->free_pg = &map->pg_rbn[pg-1];
+	/* If this is not the first generation of the map, do not read the
+	 * file contents because they could be stale. If we unconditionaly
+	 * read, another process could map the file, force a read, and revert
+	 * the memory to an older version.
+	 */
 	if ((0 == __sync_fetch_and_add(map->gen, 1)))
+		/* We created the map, read the contents from the backing file */
 		read_map_pages(map);
 	ods_rbn_init(&map->rbn, &map->map);
 	ods_rbt_ins(&ods->map_tree, &map->rbn);
@@ -522,7 +530,7 @@ static ods_map_t map_new(ods_lsos_t ods, loff_t loff, uint64_t *ref_sz)
 	return map;
 
  err_2:
-	munmap(obj_map, map_len);
+	munmap(obj_map, map_len + sizeof(uint64_t));
  err_1:
 	__ods_unlock(&ods->base);
 	assert(0);
@@ -536,10 +544,10 @@ static void pgt_unmap(ods_lsos_t ods)
 	ods->pg_table = NULL;
 }
 
-static ods_pgt_t pgt_map(ods_lsos_t ods)
+static lsos_pgt_t pgt_map(ods_lsos_t ods)
 {
 	int rc;
-	ods_pgt_t pgt_map;
+	lsos_pgt_t pgt_map;
 	struct stat sb;
 
 	rc = fstat(ods->pg_fd, &sb);
@@ -548,17 +556,17 @@ static ods_pgt_t pgt_map(ods_lsos_t ods)
 
 	pgt_map = mmap(NULL, sb.st_size,
 		       PROT_READ | PROT_WRITE,
-		       MAP_FILE | MAP_SHARED, /* | MAP_POPULATE, */
+		       MAP_FILE | MAP_SHARED,
 		       ods->pg_fd, 0);
 	if (pgt_map == MAP_FAILED)
 		goto err_0;
 
 	/* Check the Page Table signature */
-	if (memcmp(pgt_map->base.be_signature, ODS_PGT_SIGNATURE,
+	if (memcmp(pgt_map->base.be_signature, LSOS_PGT_SIGNATURE,
 		   sizeof(pgt_map->base.be_signature))) {
 		ods_lerror("The signature in the file '%s' does not match"
 			   " '%s', this is a corrupted Page Table.\n",
-			   ods->base.path, ODS_PGT_SIGNATURE);
+			   ods->base.path, LSOS_PGT_SIGNATURE);
 		errno = EINVAL;
 		goto err_1;
 	}
@@ -582,7 +590,7 @@ static ods_pgt_t pgt_map(ods_lsos_t ods)
 	return NULL;
 }
 
-static ods_pgt_t lck_map(ods_lsos_t ods)
+static lsos_pgt_t lck_map(ods_lsos_t ods)
 {
 	void *lck_map;
 
@@ -623,12 +631,12 @@ static void show_stackframe()
 }
 
 struct commit_arg_s {
-	ods_map_t map;
-	ods_pgt_t pgt;
+	lsos_map_t map;
+	lsos_pgt_t pgt;
 	int flags;
 };
 
-static void flush_commit_buffer(ods_map_t map,
+static void flush_commit_buffer(lsos_map_t map,
 				uint8_t *commit_buf,
 				uint64_t commit_fileoff,
 				uint64_t commit_len)
@@ -653,7 +661,7 @@ static void flush_commit_buffer(ods_map_t map,
 	}
 }
 
-static void commit_map_page(ods_lsos_t ods, ods_map_t map, uint64_t pg_no,
+static void commit_map_page(ods_lsos_t ods, lsos_map_t map, uint64_t pg_no,
 			    uint8_t *commit_buf,
 			    size_t commit_buflen,
 			    int *commit_fileoff,
@@ -664,7 +672,7 @@ static void commit_map_page(ods_lsos_t ods, ods_map_t map, uint64_t pg_no,
 	uint64_t pg_flen;
 	uint64_t pg_foff;
 	int rc;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	ods_pg_t pg;
 	uint64_t map_off;
 
@@ -675,6 +683,7 @@ static void commit_map_page(ods_lsos_t ods, ods_map_t map, uint64_t pg_no,
 	dst_buf = &commit_buf[*commit_bufoff];
 	rc = compress(dst_buf, &pg_flen, src_buf, ODS_PAGE_SIZE);
 	assert(rc == 0);
+	assert(pg_flen > 0);
 
 	if (pg_flen + *commit_bufoff > commit_buflen) {
 		/* Over-flowed the commit buffer, flush it */
@@ -691,27 +700,28 @@ static void commit_map_page(ods_lsos_t ods, ods_map_t map, uint64_t pg_no,
 		*commit_bufoff += pg_flen;
 	}
 
-	/* Need the lock to prevent the page table from going away
-	 * (ods_extend) while we update the page. */
 	pgt = pgt_get(ods);
 	pg = &pgt->pg_pages[pg_no];
 	pg->pg_foff = pg_foff;
 	pg->pg_flen = pg_flen;
+	assert(pg->pg_flen);
 	ods_linfo("COMMIT: pg %d bufoff %ld pg_foff %ld pg_flen %ld\n",
 		  pg_no, *commit_bufoff, pg->pg_foff, pg->pg_flen);
 }
 
-static void commit_map_pages(ods_map_t map)
+static void commit_map_pages(lsos_map_t map)
 {
 	uint8_t *commit_buf = NULL;
-	size_t commit_buflen = ODS_COMMIT_BUFLEN;
+	size_t commit_buflen = LSOS_COMMIT_BUFLEN;
 	int commit_fileoff = lseek(map->ods->data_fd, 0, SEEK_END);
 	int commit_bufoff = 0;
 	struct ods_rbn *rbn;
 	uint64_t pg_no;
+
+	clock_gettime(CLOCK_REALTIME, &map->last_commit_time);
 	for (rbn = ods_rbt_min(&map->pg_tree); rbn; rbn = ods_rbt_min(&map->pg_tree)) {
 		if (!commit_buf) {
-			commit_buf = malloc(ODS_COMMIT_BUFLEN + ODS_PAGE_SIZE);
+			commit_buf = malloc(LSOS_COMMIT_BUFLEN + ODS_PAGE_SIZE);
 			assert(commit_buf);
 		}
 		ods_rbt_del(&map->pg_tree, rbn);
@@ -733,16 +743,17 @@ static void commit_map_pages(ods_map_t map)
 	}
 }
 
-static void read_map_pages(ods_map_t map)
+static void read_map_pages(lsos_map_t map)
 {
 	uint8_t file_data[ODS_PAGE_SIZE];
-	ods_pgt_t pgt = map->ods->pg_table;
+	lsos_pgt_t pgt = map->ods->pg_table;
 	ods_pg_t pg;
 	uint64_t pg_no;
 	size_t dst_sz;
 	uint64_t map_off;
 	int rc;
 
+	clock_gettime(CLOCK_REALTIME, &map->last_read_time);
 	pg_no = map->map.off >> ODS_PAGE_SHIFT;
 	map_off = 0;
 	do {
@@ -761,7 +772,7 @@ static void read_map_pages(ods_map_t map)
 	} while (pg_no < pgt->pg_count && map_off < map->map.len);
 }
 
-static inline void map_put(ods_map_t map)
+static inline void map_put(lsos_map_t map)
 {
 	if (!map)
 		return;
@@ -784,13 +795,16 @@ static inline void map_put(ods_map_t map)
 				if (map_path[rc] == '/')
 					map_path[rc] = '_';
 			}
+#if 0
+			printf("%s: Unlinking %s\n", __func__, map_path);
 			rc = shm_unlink(map_path);
 			if (rc)
 				ods_lerror("Error %d unlinking %s\n", rc, map_path);
+#endif
 		}
 		rc = munmap(map->gen, map->map.len + sizeof(uint64_t));
 		assert(0 == rc);
-		if (1) { // __ods_debug) {
+		if (__ods_debug) {
 			/*
 			 * DEBUG: run through the object list and ensure no
 			 * object has this as a reference
@@ -801,7 +815,7 @@ static inline void map_put(ods_map_t map)
 					ods_lfatal("obj %p map %p ods %p\n",
 						   obj, map, map->ods);
 					ods_info(&map->ods->base, __ods_log_fp, ODS_INFO_ALL);
-					assert(1);
+					assert(0);
 				}
 			}
 		}
@@ -812,7 +826,7 @@ static inline void map_put(ods_map_t map)
 static int print_map(struct ods_rbn *rbn, void *arg, int l)
 {
 	FILE *fp = arg;
-	ods_map_t map = container_of(rbn, struct ods_map_s, rbn);
+	lsos_map_t map = container_of(rbn, struct lsos_map_s, rbn);
 
 	fprintf(fp, "%14p %5d %14p %14zu %14p\n",
 		map, map->refcount, (void *)map->map.off, map->map.len, map->data);
@@ -877,11 +891,11 @@ static int ods_lsos_lock_cleanup(const char *path)
 {
 	char tmp_path[PATH_MAX];
 	int id, pg_fd, rc;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	pthread_mutex_t *mtx;
 
 	/* Open the page table file */
-	sprintf(tmp_path, "%s%s", path, ODS_PGTBL_SUFFIX);
+	sprintf(tmp_path, "%s%s", path, LSOS_PGTBL_SUFFIX);
 	pg_fd = open(tmp_path, O_RDWR);
 	if (pg_fd < 0) {
 		rc = errno;
@@ -895,9 +909,6 @@ static int ods_lsos_lock_cleanup(const char *path)
 		rc = errno;
 		goto err_1;
 	}
-
-	mtx = &pgt->pgt_lock.mutex;
-	check_lock(mtx, 1);
 
 	for (id = 0; id < ODS_LOCK_CNT; id++) {
 		mtx = &pgt->lck_tbl[id].mutex;
@@ -915,12 +926,12 @@ static int ods_lsos_lock_info(const char *path, FILE *fp)
 {
 	char tmp_path[PATH_MAX];
 	int id, pg_fd, rc;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	pthread_mutex_t *mtx;
 	int do_hdr = 1;
 
 	/* Open the page table file */
-	sprintf(tmp_path, "%s%s", path, ODS_PGTBL_SUFFIX);
+	sprintf(tmp_path, "%s%s", path, LSOS_PGTBL_SUFFIX);
 	pg_fd = open(tmp_path, O_RDWR);
 	if (pg_fd < 0) {
 		rc = errno;
@@ -934,9 +945,6 @@ static int ods_lsos_lock_info(const char *path, FILE *fp)
 		rc = errno;
 		goto err_1;
 	}
-
-	mtx = &pgt->pgt_lock.mutex;
-	print_lock(fp, &do_hdr, tmp_path, "Global", 0, mtx);
 
 	for (id = 0; id < ODS_LOCK_CNT; id++) {
 		mtx = &pgt->lck_tbl[id].mutex;
@@ -990,9 +998,6 @@ static void __lock_info(ods_lsos_t ods, FILE *fp)
 	int do_hdr = 1;
 	int id;
 
-	mtx = &ods->pg_table->pgt_lock.mutex;
-	print_lock(fp, &do_hdr, ods->base.path, "Global", 0, mtx);
-
 	for (id = 0; id < ODS_LOCK_CNT; id++) {
 		mtx = &ods->pg_table->lck_tbl[id].mutex;
 		print_lock(fp, &do_hdr, ods->base.path, "User", id, mtx);
@@ -1025,10 +1030,10 @@ static void ods_lsos_info(ods_t ods_, FILE *fp, int flags)
 static void ods_lsos_obj_put(ods_obj_t obj)
 {
 	assert(obj && obj->ods && obj->refcount == 0);
-	map_put((ods_map_t)obj->context);
+	map_put((lsos_map_t)obj->context);
 }
 
-static void __lsos_update(ods_map_t map, ods_ref_t ref, size_t len)
+static void __lsos_update(lsos_map_t map, ods_ref_t ref, size_t len)
 {
 	uint64_t pg_no, pg_start, pg_end, pg_mapped;
 	struct ods_rbn *rbn;
@@ -1060,7 +1065,7 @@ static void __lsos_update(ods_map_t map, ods_ref_t ref, size_t len)
 static void ods_lsos_update(ods_t ods_, ods_ref_t ref, loff_t offset, size_t len)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	ods_map_t map;
+	lsos_map_t map;
 	struct map_key_s key;
 	struct ods_rbn *rbn;
 
@@ -1076,7 +1081,7 @@ static void ods_lsos_update(ods_t ods_, ods_ref_t ref, loff_t offset, size_t len
 	if (!rbn) {
 		assert(0 == "Cannot find map");
 	}
-	map = container_of(rbn, struct ods_map_s, rbn);
+	map = container_of(rbn, struct lsos_map_s, rbn);
 	__lsos_update(map, ref, len);
 	__ods_unlock(ods_);
 	return;
@@ -1086,7 +1091,7 @@ static void *ods_lsos_ref_as_ptr(ods_t ods_, ods_ref_t ref,
 	uint64_t *ref_sz, void **context)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	ods_map_t map;
+	lsos_map_t map;
 	if (!ref || !ods_)
 		return NULL;
 	map = map_new(ods, ref, ref_sz);
@@ -1097,7 +1102,7 @@ static void *ods_lsos_ref_as_ptr(ods_t ods_, ods_ref_t ref,
 	return &(map->data[ref - map->map.off]);
 }
 
-LIST_HEAD(map_list_head, ods_map_s);
+LIST_HEAD(map_list_head, lsos_map_s);
 struct del_fn_arg {
 	time_t timeout;
 	struct map_list_head *del_q;
@@ -1107,7 +1112,7 @@ struct del_fn_arg {
 #if 1
 static void empty_del_list(struct map_list_head *del_q)
 {
-	ods_map_t map;
+	lsos_map_t map;
 	/* Run through the delete queue and destroy/commit all maps */
 	while (!LIST_EMPTY(del_q)) {
 		map = LIST_FIRST(del_q);
@@ -1128,23 +1133,15 @@ static int ods_lsos_extend(ods_t ods_, size_t sz)
 	struct stat data_sb;
 	struct ods_pg_s *pg;
 	size_t n_pages;
+	lsos_pgt_t pgt;
 	int rc;
 
 	if (0 == (ods_->o_perm & ODS_PERM_WR))
 		return EPERM;
 
 	__ods_lock(ods_);
-	__pgt_lock(ods);
-	/*
-	 * Update our cached sizes in case they have been changed
-	 * since our last map_new()
-	 */
-	rc = fstat(ods->pg_fd, &pg_sb);
-	if (rc)
-		goto out;
-	rc = fstat(ods->data_fd, &data_sb);
-	if (rc)
-		goto out;
+	lsos_commit_no_lock(ods, ODS_COMMIT_SYNC);
+	pgt = ods->pg_table;
 
 	/*
 	 * Extend the page table first, that way if we fail extending
@@ -1152,8 +1149,8 @@ static int ods_lsos_extend(ods_t ods_, size_t sz)
 	 * down and leave the object store in a consistent state
 	 */
 	n_pages = (sz + ODS_PAGE_SIZE - 1) >> ODS_PAGE_SHIFT;
-	uint64_t pg_sz = (uint64_t)&((struct ods_pgt_s *)0)->
-		pg_pages[n_pages + ods->pg_table->pg_count];
+	uint64_t pg_sz = (uint64_t)&((struct lsos_pgt_s *)0)->
+		pg_pages[n_pages + pgt->pg_count];
 	rc = ftruncate(ods->pg_fd, pg_sz);
 	if (rc)
 		goto out;
@@ -1171,12 +1168,36 @@ static int ods_lsos_extend(ods_t ods_, size_t sz)
 		rc = ENOMEM;
 		goto out;
 	}
-	/* Update the page map to include the new pages */
-	pg = &ods->pg_table->pg_pages[ods->pg_table->pg_count];
-	pg->pg_count = n_pages;
-	pg->pg_next = ods->pg_table->pg_free;
-	ods->pg_table->pg_free = ods->pg_table->pg_count;
-	ods->pg_table->pg_count += n_pages;
+	/*
+	 * Update the cached file sizes
+	 */
+	rc = fstat(ods->pg_fd, &pg_sb);
+	if (rc)
+		goto out;
+	rc = fstat(ods->data_fd, &data_sb);
+	if (rc)
+		goto out;
+
+	uint64_t pg_no;
+	pgt = ods->pg_table;
+	for (pg_no = pgt->pg_free; pg_no != 0; pg_no = pg->pg_next) {
+		/* See if there is an extent at the end of the page file */
+		pg = &pgt->pg_pages[pg_no];
+		if (pg->pg_count + pg_no == pgt->pg_count)
+			break;
+	}
+	if (pg_no) {
+		/* Extend the extent currently at the end of the page table */
+		pg = &pgt->pg_pages[pg_no];
+		pg->pg_count += n_pages;
+	} else {
+		/* Insert the new extent into the page table */
+		pg = &pgt->pg_pages[pgt->pg_count];
+		pg->pg_count = n_pages;
+		pg->pg_next = pgt->pg_free;
+		pgt->pg_free = pgt->pg_count;
+	}
+	pgt->pg_count += n_pages;
 
 	/* Update the cached file sizes. */
 	ods->data_sz = data_sb.st_size;
@@ -1192,7 +1213,6 @@ static int ods_lsos_extend(ods_t ods_, size_t sz)
 			   rc, __func__, ods->pg_table, ods->pg_sz);
 	}
  out:
-	__pgt_unlock(ods);
 	__ods_unlock(ods_);
 	return rc;
 }
@@ -1218,7 +1238,7 @@ static int ods_lsos_stat_get(ods_t ods_, ods_stat_t osb)
 	ods_lsos_t ods = (ods_lsos_t)ods_;
 	int bkt, blk;
 	uint64_t allocb, freeb, pg_no;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	ods_pg_t pg;
 	__ods_lock(ods_);
 	pgt = pgt_get(ods);
@@ -1268,25 +1288,25 @@ static int __ods_create(const char *path, int o_mode)
 	int rc;
 
 	/* Check if the data file already exists */
-	sprintf(tmp_path, "%s%s", path, ODS_OBJ_SUFFIX);
+	sprintf(tmp_path, "%s%s", path, LSOS_OBJ_SUFFIX);
 	rc = stat(tmp_path, &sb);
 	if ((rc < 0 && errno != ENOENT) || (!rc))
 		return (rc ? errno : EEXIST);
 
 	/* Check if the page file already exists */
-	sprintf(tmp_path, "%s%s", path, ODS_PGTBL_SUFFIX);
+	sprintf(tmp_path, "%s%s", path, LSOS_PGTBL_SUFFIX);
 	rc = stat(tmp_path, &sb);
 	if (rc < 0 && errno != ENOENT)
 		return errno;
 
 	/* Create the data file */
-	sprintf(tmp_path, "%s%s", path, ODS_OBJ_SUFFIX);
+	sprintf(tmp_path, "%s%s", path, LSOS_OBJ_SUFFIX);
 	dat_fd = creat(tmp_path, o_mode);
 	if (dat_fd < 0)
 		return errno;
 
 	/* Create the page file */
-	sprintf(tmp_path, "%s%s", path, ODS_PGTBL_SUFFIX);
+	sprintf(tmp_path, "%s%s", path, LSOS_PGTBL_SUFFIX);
 	pg_fd = creat(tmp_path, o_mode);
 	if (pg_fd < 0)
 		goto out;
@@ -1310,8 +1330,8 @@ static int ods_lsos_destroy(ods_t ods)
 	int rc;
 	int status = 0;
 
-	sprintf(tmp_obj_path, "%s%s", ods->path, ODS_OBJ_SUFFIX);
-	sprintf(tmp_pg_path, "%s%s", ods->path, ODS_PGTBL_SUFFIX);
+	sprintf(tmp_obj_path, "%s%s", ods->path, LSOS_OBJ_SUFFIX);
+	sprintf(tmp_pg_path, "%s%s", ods->path, LSOS_PGTBL_SUFFIX);
 
 	ods_close(ods, ODS_COMMIT_SYNC);
 
@@ -1337,7 +1357,7 @@ static uint64_t alloc_pages(ods_lsos_t ods_, size_t pg_needed)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
 	uint64_t pg_no, p_pg_no, n_pg_no;
-	ods_pgt_t pgt = ods->pg_table;
+	lsos_pgt_t pgt = ods->pg_table;
 
 	p_pg_no = 0;
 	/* Search for an extent large enough to satisfy pg_needed */
@@ -1460,7 +1480,7 @@ static struct bkt_bits {
 	{   63, 2048,    2, 0x0000000000000003, 0x0000000000000000},
 };
 
-static uint64_t replenish_bkt(ods_lsos_t ods, ods_pgt_t pgt, int bkt)
+static uint64_t replenish_bkt(ods_lsos_t ods, lsos_pgt_t pgt, int bkt)
 {
 	uint64_t pg_no = alloc_pages(ods, 1);
 	if (!pg_no)
@@ -1475,7 +1495,7 @@ static uint64_t replenish_bkt(ods_lsos_t ods, ods_pgt_t pgt, int bkt)
 	return pg_no;
 }
 
-static void del_bkt_tbl_pg(ods_pgt_t pgt, int bkt, uint32_t pg_no)
+static void del_bkt_tbl_pg(lsos_pgt_t pgt, int bkt, uint32_t pg_no)
 {
 	uint64_t bkt_pg, prev_pg;
 	ods_pg_t pg;
@@ -1500,7 +1520,7 @@ static void del_bkt_tbl_pg(ods_pgt_t pgt, int bkt, uint32_t pg_no)
 	assert(0 == "Attempt to remove a block that was not on the free list");
 }
 
-static ods_ref_t alloc_blk(ods_lsos_t ods, ods_pgt_t pgt, uint64_t sz)
+static ods_ref_t alloc_blk(ods_lsos_t ods, lsos_pgt_t pgt, uint64_t sz)
 {
 	int blk, bkt = size_to_bkt(sz);
 	ods_pg_t pg;
@@ -1535,15 +1555,14 @@ static ods_ref_t ods_lsos_alloc(ods_t ods_, size_t sz)
 	ods_lsos_t ods = (ods_lsos_t)ods_;
 	uint64_t pg_no;
 	ods_ref_t ref = 0;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 
 	if (0 == (ods->base.o_perm & ODS_PERM_WR)) {
 		errno = EPERM;
 		return 0;
 	}
 
-	__pgt_lock(ods);
-
+	__ods_lock(ods_);
 	/* Get and/or refresh the page table */
 	pgt = pgt_get(ods);
 	if (!pgt)
@@ -1564,7 +1583,7 @@ static ods_ref_t ods_lsos_alloc(ods_t ods_, size_t sz)
  out:
 	if (__ods_debug && ref)
 		assert(ref_valid(ods, ref));
-	__pgt_unlock(ods);
+	__ods_unlock(ods_);
 	return ref;
 }
 
@@ -1613,7 +1632,7 @@ static inline int ref_to_blk_no(ods_lsos_t ods, ods_ref_t ref)
 static int ref_valid(ods_lsos_t ods, ods_ref_t ref)
 {
 	uint64_t pg_no = ref_to_page_no(ref);
-	ods_pgt_t pgt = ods->pg_table;
+	lsos_pgt_t pgt = ods->pg_table;
 
 	if (0 == (pgt->pg_pages[pg_no].pg_flags & ODS_F_ALLOCATED))
 		return 0;
@@ -1645,13 +1664,13 @@ static int ods_lsos_ref_valid(ods_t ods_, ods_ref_t ref)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
 	int rc;
-	__pgt_lock(ods);
+	__ods_lock(ods_);
 	rc = ref_valid(ods, ref);
-	__pgt_unlock(ods);
+	__ods_unlock(ods_);
 	return rc;
 }
 
-uint64_t ods_get_alloc_size(ods_map_t map, uint64_t size)
+uint64_t ods_get_alloc_size(lsos_map_t map, uint64_t size)
 {
 	if (size < ODS_PAGE_SIZE)
 		return bkt_to_size(size_to_bkt(size));
@@ -1661,7 +1680,7 @@ uint64_t ods_get_alloc_size(ods_map_t map, uint64_t size)
 
 static void free_blk(ods_lsos_t ods, ods_ref_t ref)
 {
-	ods_pgt_t pgt = ods->pg_table;
+	lsos_pgt_t pgt = ods->pg_table;
 	ods_pg_t pg;
 	int bkt, blk_no, pg_no;
 
@@ -1713,7 +1732,7 @@ static void free_blk(ods_lsos_t ods, ods_ref_t ref)
 
 static void free_pages(ods_lsos_t ods, uint64_t pg_no)
 {
-	ods_pgt_t pgt = ods->pg_table;
+	lsos_pgt_t pgt = ods->pg_table;
 	ods_pg_t pg, next_ext;
 	uint64_t count;
 
@@ -1731,6 +1750,8 @@ static void free_pages(ods_lsos_t ods, uint64_t pg_no)
 	for (count = pg->pg_count; count; count--) {
 		/* Mark all the pages in this extent as free */
 		pg->pg_flags = 0;
+		pg->pg_foff = 0;
+		pg->pg_flen = 0;
 		pg++;
 	}
 	pg = &pgt->pg_pages[pg_no];
@@ -1783,28 +1804,28 @@ static void free_pages(ods_lsos_t ods, uint64_t pg_no)
 
 static int commit_map_fn(struct ods_rbn *rbn, void *arg, int l)
 {
-	ods_map_t map = container_of(rbn, struct ods_map_s, rbn);
+	lsos_map_t map = container_of(rbn, struct lsos_map_s, rbn);
 	commit_map_pages(map);
 	return 0;
 }
 
-/*
- * This function is thread safe.
- */
+static void lsos_commit_no_lock(ods_lsos_t ods, int flags)
+{
+	ods_rbt_traverse(&ods->map_tree, commit_map_fn, (void *)(unsigned long)flags);
+}
+
 static void ods_lsos_commit(ods_t ods_, int flags)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	int mflag = (flags ? MS_SYNC : MS_ASYNC);
 	__ods_lock(ods_);
-	ods_rbt_traverse(&ods->map_tree, commit_map_fn, (void *)(unsigned long)mflag);
+	lsos_commit_no_lock(ods, flags);
 	__ods_unlock(ods_);
-	ods_lsos_flush_data(ods_, 0);
 }
 
 static int ods_lsos_close(ods_t ods_, int flags)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	ods_map_t map;
+	lsos_map_t map;
 	if (!ods)
 		return EINVAL;
 
@@ -1819,7 +1840,7 @@ static int ods_lsos_close(ods_t ods_, int flags)
 	struct ods_rbn *rbn;
 	while ((rbn = ods_rbt_min(&ods->map_tree))) {
 		int rc;
-		map = container_of(rbn, struct ods_map_s, rbn);
+		map = container_of(rbn, struct lsos_map_s, rbn);
 		ods_rbt_del(&ods->map_tree, rbn);
 		if (0 == __sync_sub_and_fetch(map->gen, 1)) {
 			char map_path[PATH_MAX];
@@ -1831,11 +1852,13 @@ static int ods_lsos_close(ods_t ods_, int flags)
 				if (map_path[rc] == '/')
 					map_path[rc] = '_';
 			}
+#if 0
 			rc = shm_unlink(map_path);
 			if (rc) {
 				ods_lerror("Error %d unlinking shared memory %s",
 					rc, map_path);
 			}
+#endif
 		}
 		rc = munmap(map->gen, map->map.len + sizeof(uint64_t));
 		assert(0 == rc);
@@ -1849,7 +1872,7 @@ static int ods_lsos_close(ods_t ods_, int flags)
 static void free_ref(ods_lsos_t ods, ods_ref_t ref)
 {
 	uint64_t pg_no = ref_to_page_no(ref);
-	ods_pgt_t pgt = ods->pg_table;
+	lsos_pgt_t pgt = ods->pg_table;
 
 	assert(pg_no < ods->pg_table->pg_count);
 	if (pgt->pg_pages[pg_no].pg_flags & ODS_F_IDX_VALID)
@@ -1862,11 +1885,11 @@ static uint32_t ods_lsos_ref_status(ods_t ods_, ods_ref_t ref)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
 	uint64_t pg_no;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	ods_pg_t pg;
 	uint32_t status = 0;
 
-	__pgt_lock(ods);
+	__ods_lock(ods_);
 
 	if (!ref_valid(ods, ref)) {
 		status |= ODS_REF_STATUS_INVALID;
@@ -1888,19 +1911,16 @@ static uint32_t ods_lsos_ref_status(ods_t ods_, ods_ref_t ref)
 			status |= ODS_REF_STATUS_FREE;
 	}
  out:
-	__pgt_unlock(ods);
+	__ods_unlock(ods_);
 	return status;
 }
 
-/*
- * This function is thread safe
- */
 static void ods_lsos_delete(ods_t ods_, ods_ref_t ref)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	__pgt_lock(ods);
+	__ods_lock(ods_);
 	free_ref(ods, ref);
-	__pgt_unlock(ods);
+	__ods_unlock(ods_);
 }
 
 static void ods_lsos_dump(ods_t ods_, FILE *fp)
@@ -1911,7 +1931,7 @@ static void ods_lsos_dump(ods_t ods_, FILE *fp)
 	fprintf(fp, "%-32s : %d\n", "Page File Fd", ods->pg_fd);
 	fprintf(fp, "%-32s : %zu\n", "Page File Size", ods->pg_sz);
 
-	ods_pgt_t pgt = ods->pg_table;
+	lsos_pgt_t pgt = ods->pg_table;
 	ods_pg_t pg;
 	uint64_t pg_no;
 
@@ -2000,7 +2020,7 @@ static int ods_lsos_obj_iter(ods_t ods_, ods_obj_iter_pos_t pos,
 			 ods_obj_iter_fn_t iter_fn, void *arg)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	ods_pgt_t pgt = ods->pg_table;
+	lsos_pgt_t pgt = ods->pg_table;
 	ods_pg_t pg;
 	uint64_t pg_no, blk;
 	int bkt, rc = 0;
@@ -2055,7 +2075,7 @@ static int q4_del_fn(struct ods_rbn *rbn, void *arg, int l)
 {
 	struct del_fn_arg *darg = arg;
 
-	ods_map_t map = container_of(rbn, struct ods_map_s, rbn);
+	lsos_map_t map = container_of(rbn, struct lsos_map_s, rbn);
 	darg->mapped += map->map.len;
 	if (map->refcount > 1) {
 		map->last_used = time(NULL);
@@ -2074,7 +2094,7 @@ static int q4_del_fn(struct ods_rbn *rbn, void *arg, int l)
 static void ods_lsos_release_dead_locks(ods_t ods_)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	pthread_mutex_t *mtx;
 	int id;
 
@@ -2082,9 +2102,6 @@ static void ods_lsos_release_dead_locks(ods_t ods_)
 	pgt = pgt_get(ods);
 	if (!pgt)
 		goto out;
-
-	mtx = &pgt->pgt_lock.mutex;
-	check_lock(mtx, 1);
 
 	for (id = 0; id < ODS_LOCK_CNT; id++) {
 		mtx = &pgt->lck_tbl[id].mutex;
@@ -2111,7 +2128,7 @@ static uint64_t ods_lsos_flush_data(ods_t ods_, int keep_time)
 		struct ods_rbn *rbn;
 		__ods_lock(&ods->base);
 		ODS_RBT_FOREACH(rbn, &ods->map_tree) {
-			ods_map_t map = container_of(rbn, struct ods_map_s, rbn);
+			lsos_map_t map = container_of(rbn, struct lsos_map_s, rbn);
 			commit_map_pages(map);
 		}
 		__ods_unlock(&ods->base);
@@ -2142,10 +2159,12 @@ static int64_t map_cmp(void *akey, const void *bkey, void *arg)
                 return -1;
         if (amap->off > bmap->off)
                 return 1;
+#if 0
         if (amap->len < bmap->len)
                 return -1;
         if (amap->len > bmap->len)
                 return 1;
+#endif
         return 0;
 }
 
@@ -2200,12 +2219,11 @@ static int ods_lsos_set(ods_t ods_, int cfg_id, ...)
 int ods_lsos_begin(ods_t ods_, struct timespec *wait)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	uint64_t pid = (uint64_t)getpid();
 	int rc = EINVAL;
 
 	__ods_lock(ods_);
-	__pgt_lock(ods);
 	pgt = pgt_get(ods);
 	if (!pgt)
 		goto out;
@@ -2227,7 +2245,6 @@ int ods_lsos_begin(ods_t ods_, struct timespec *wait)
 	}
 	rc = 0;
  out:
-	__pgt_unlock(ods);
 	__ods_unlock(ods_);
 	return rc;
 }
@@ -2235,11 +2252,10 @@ int ods_lsos_begin(ods_t ods_, struct timespec *wait)
 int ods_lsos_end(ods_t ods_)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	int rc = 0;
 
 	__ods_lock(ods_);
-	__pgt_lock(ods);
 
 	pgt = pgt_get(ods);
 	if (!pgt) {
@@ -2248,7 +2264,6 @@ int ods_lsos_end(ods_t ods_)
 	}
 	__sync_lock_release(&pgt->pgt_x, 0);
  out:
-	__pgt_unlock(ods);
 	__ods_unlock(ods_);
 	return rc;
 }
@@ -2256,11 +2271,10 @@ int ods_lsos_end(ods_t ods_)
 pid_t ods_lsos_test(ods_t ods_)
 {
 	ods_lsos_t ods = (ods_lsos_t)ods_;
-	ods_pgt_t pgt;
+	lsos_pgt_t pgt;
 	pid_t pid;
 
 	__ods_lock(ods_);
-	__pgt_lock(ods);
 
 	pgt = pgt_get(ods);
 	if (!pgt) {
@@ -2270,7 +2284,6 @@ pid_t ods_lsos_test(ods_t ods_)
 	}
 	pid = (pid_t)pgt->pgt_x;
  out:
-	__pgt_unlock(ods);
 	__ods_unlock(ods_);
 	return pid;
 }
@@ -2354,7 +2367,7 @@ ods_t ods_lsos_open(const char *path, ods_perm_t o_perm, int o_mode)
 	}
 
 	/* Open the data file */
-	sprintf(tmp_path, "%s%s", path, ODS_OBJ_SUFFIX);
+	sprintf(tmp_path, "%s%s", path, LSOS_OBJ_SUFFIX);
 	data_fd = open(tmp_path, O_RDWR);
 	if (data_fd < 0) {
 		if (ods->base.o_perm & ODS_PERM_CREAT) {
@@ -2371,7 +2384,7 @@ ods_t ods_lsos_open(const char *path, ods_perm_t o_perm, int o_mode)
 	ods->data_fd = data_fd;
 
 	/* Open the page table file */
-	sprintf(tmp_path, "%s%s", path, ODS_PGTBL_SUFFIX);
+	sprintf(tmp_path, "%s%s", path, LSOS_PGTBL_SUFFIX);
 	pg_fd = open(tmp_path, O_RDWR);
 	if (pg_fd < 0)
 		goto err;
@@ -2390,7 +2403,7 @@ ods_t ods_lsos_open(const char *path, ods_perm_t o_perm, int o_mode)
 	if (!lck_map(ods))
 		goto err;
 
-	ods->obj_map_sz = LSOS_DEFAULT_MAP_SIZE;
+	ods->obj_map_sz = LSOS_MAP_SZ;
 	ods_rbt_init(&ods->map_tree, map_cmp, NULL);
 	close(lock_fd);
 	return &ods->base;

@@ -50,7 +50,8 @@
  * The ODS obj map is a partial map of the ODS object file.
  */
 typedef struct ods_lsos_s *ods_lsos_t;
-struct ods_map_s {
+typedef struct lsos_map_s *lsos_map_t;
+struct lsos_map_s {
 	/*
 	 * Reference count for the map. Every ods_obj has a
 	 * reference. When the last reference is dropped, the map is a
@@ -71,13 +72,14 @@ struct ods_map_s {
 
 	/* time() last used */
 	time_t last_used;
-
+	struct timespec last_commit_time;
+	struct timespec last_read_time;
 	struct map_key_s {
 		loff_t off;		/* Map offset */
-		size_t len;		/* This length of this map in Bytes */
+		size_t len;		/* This length of this map in bytes */
 	} map;
 	struct ods_rbn rbn;		/* Active map tree */
-	LIST_ENTRY(ods_map_s) entry; /* Queued for deletion */
+	LIST_ENTRY(lsos_map_s) entry; /* Queued for deletion */
 	struct ods_rbn *free_pg;
 	struct ods_rbn pg_rbn[0];
 };
@@ -100,19 +102,19 @@ typedef struct ods_lsos_s {
 	uint64_t pg_gen;
 
 	/* Pointer to the page-file data in memory */
-	struct ods_pgt_s *lck_table; /* never grows, persistent until close */
-	struct ods_pgt_s *pg_table; /* grows on ods_extend */
+	struct lsos_pgt_s *lck_table; /* never grows, persistent until close */
+	struct lsos_pgt_s *pg_table; /* grows on ods_extend */
 
 	/* Current ODS map size for new maps in bytes */
 	size_t obj_map_sz;
 
 	/* Tree of object maps. Key is file offset and map length. */
-	ods_map_t last_map;
+	lsos_map_t last_map;
 	struct ods_rbt map_tree;
 } *ods_lsos_t;
 
 #define ODS_OBJ_SIGNATURE "OBJSTORE"
-#define ODS_PGT_SIGNATURE ODS_BE_SIGNATURE
+#define LSOS_PGT_SIGNATURE ODS_BE_SIGNATURE
 
 #define ODS_GRAIN_SIZE	 32
 #define ODS_GRAIN_SHIFT	 5
@@ -177,23 +179,22 @@ typedef struct ods_lock_s {
 
 #pragma pack(4)
 
-#define ODS_PGT_PFX_SZ  (sizeof(struct ods_backend_s) + \
+#define LSOS_PGT_PFX_SZ  (sizeof(struct ods_backend_s) + \
 			 (3 * sizeof(uint64_t)) +	\
 			 sizeof(ods_lock_t)		\
 			 )
-#define ODS_LOCK_MEM_SZ	(ODS_PAGE_SIZE - ODS_PGT_PFX_SZ - sizeof(uint64_t))
+#define ODS_LOCK_MEM_SZ	(ODS_PAGE_SIZE - LSOS_PGT_PFX_SZ - sizeof(uint64_t))
 #define ODS_LOCK_CNT	(ODS_LOCK_MEM_SZ/ sizeof(ods_lock_t))
 
 typedef struct ods_bkt_s {
 	uint64_t pg_next;	/* next bucket */
 } *ods_bkt_t;
 
-typedef struct ods_pgt_s {
+typedef struct lsos_pgt_s {
 	struct ods_backend_s base;
 	uint64_t pg_gen;	/* generation number */
 	uint64_t pg_free;	/* first free page number */
 	uint64_t pg_count;	/* count of pages */
-	ods_lock_t pgt_lock;	/* inter-process page-table lock */
 	/* Inter-process locks for applications */
 	union {
 		unsigned char lock_mem[ODS_LOCK_MEM_SZ];
@@ -203,7 +204,7 @@ typedef struct ods_pgt_s {
 	/* Should begin on a 4096B boundary */
 	struct ods_bkt_s bkt_table[ODS_BKT_TABLE_SZ];
 	struct ods_pg_s pg_pages[0];/* array of page control information */
-} *ods_pgt_t;
+} *lsos_pgt_t;
 
 struct ods_obj_data_s {
 	char obj_signature[8];	 /* obj signature 'OBJSTORE' */
@@ -221,9 +222,6 @@ struct ods_obj_data_s {
 #define ODS_DEF_GC_TIMEOUT	10 /* 10 seconds */
 extern time_t __ods_gc_timeout;
 
-/* Default map size */
-#define ODS_MIN_MAP_SZ	(64 * ODS_PAGE_SIZE)	/* 256K */
-#define ODS_DEF_MAP_SZ	(256 * ODS_PAGE_SIZE)	/* 1M */
-#define ODS_MAX_MAP_SZ	(512 * ODS_DEF_MAP_SZ)	/* 512M */
+#define LSOS_MAP_SZ	(256 * ODS_PAGE_SIZE)	/* 1M */
 
 #endif

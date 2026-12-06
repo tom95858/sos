@@ -72,7 +72,7 @@ typedef struct ht_entry_s {
 } *ht_entry_t;
 
 typedef uint64_t (*ht_hash_fn_t)(const char *key, int key_len, uint64_t seed);
-#define HT_DEF_TBL_SIZE 1048583
+#define HT_DEF_TBL_SIZE 65521	/* closest prime <= 65536 */
 #define HT_HASH_FNV_32	1
 #define HT_HASH_FNV_64	2
 typedef struct ht_udata {

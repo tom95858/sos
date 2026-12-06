@@ -54,7 +54,7 @@
 #include "bxt.h"
 #include "ods_log.h"
 
-/* #define ODS_DEBUG */
+#define BXT_DEBUG
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
 
 #define TPRINTF(_fp_, _fmt_, ...) { if (fp) fprintf(_fp_, "%s: " _fmt_ , ods_path(t->ods), ## __VA_ARGS__); }
@@ -188,7 +188,7 @@ static void print_info(ods_idx_t idx, FILE *fp)
 	fflush(fp);
 }
 
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 static void debug_verify_node(bxt_t t, ods_obj_t node)
 {
 	int i, j;
@@ -231,6 +231,28 @@ static int verify_record(bxt_t t, ods_obj_t rec, FILE *fp)
 			(void *)rec->ref);
 		rc = 1;
 	}
+	ods_obj_t next = ods_ref_as_obj(t->ods, REC(rec)->next_ref);
+	ods_obj_t prev = ods_ref_as_obj(t->ods, REC(rec)->prev_ref);
+	ods_key_t rec_key = ods_ref_as_obj(t->ods, REC(rec)->key_ref);
+	ods_key_t prev_key = NULL;
+	ods_key_t next_key = NULL;
+	if (prev) {
+		prev_key = ods_ref_as_obj(t->ods, REC(prev)->key_ref);
+		/* The previous key should not be greater than the record key. */
+		if (t->comparator(prev_key, rec_key) > 0)
+			rc = 1;
+	}
+	if (next) {
+		next_key = ods_ref_as_obj(t->ods, REC(next)->key_ref);
+		/* The next key should not be less than the record key. */
+		if (t->comparator(next_key, rec_key) < 0)
+			rc = 1;
+	}
+	ods_obj_put(prev_key);
+	ods_obj_put(next_key);
+	ods_obj_put(next);
+	ods_obj_put(prev);
+	ods_obj_put(rec_key);
 	return rc;
 }
 
@@ -532,6 +554,9 @@ ods_obj_t leaf_find(bxt_t t, ods_key_t key)
 corrupted:
 	/* Corrupted index */
 	ods_lerror("The index '%s' is corrupted.\n", ods_path(t->ods));
+#ifdef BXT_DEBUG
+	assert(0 == "Corrupted tree.");
+#endif
 	errno = EINVAL;
 	return NULL;
 }
@@ -974,8 +999,16 @@ static int find_key_idx(bxt_t t, ods_obj_t leaf, ods_key_t key, int *found)
 	int i;
 	assert(NODE(leaf)->is_leaf);
 	for (i = 0; i < NODE(leaf)->count; i++) {
+#if 1
+		ods_obj_t rec;
+		if (L_ENT(leaf,i).tail_ref)
+			rec = ods_ref_as_obj(t->ods, L_ENT(leaf,i).tail_ref);
+		else
+			rec = ods_ref_as_obj(t->ods, L_ENT(leaf,i).head_ref);
+#else
 		ods_obj_t rec =
 			ods_ref_as_obj(t->ods, L_ENT(leaf,i).head_ref);
+#endif
 		ods_key_t entry_key =
 			ods_ref_as_obj(t->ods, REC(rec)->key_ref);
 		rc = t->comparator(key, entry_key);
@@ -992,6 +1025,10 @@ int leaf_insert(bxt_t t, ods_obj_t leaf, ods_obj_t new_rec, int ent, int dup)
 {
 	ods_obj_t entry, next_rec, prev_rec;
 	int j;
+#ifdef BXT_DEBUG
+	if (verify_record(t, new_rec, stdout))
+		assert(0 == "Record is not valid");;
+#endif
 	if (dup) {
 		assert(REC(new_rec)->key_ref == 0);
 		/*
@@ -1058,27 +1095,9 @@ int leaf_insert(bxt_t t, ods_obj_t leaf, ods_obj_t new_rec, int ent, int dup)
 	L_ENT(leaf,ent).head_ref = ods_obj_ref(new_rec);
 	L_ENT(leaf,ent).tail_ref = ods_obj_ref(new_rec);
  out:
-#ifdef ODS_DEBUG
-	{
-		ods_key_t next = ods_ref_as_obj(t->ods, REC(new_rec)->next_ref);
-		ods_obj_t prev = ods_ref_as_obj(t->ods, REC(new_rec)->prev_ref);
-		ods_key_t rec_key = ods_ref_as_obj(t->ods, REC(new_rec)->key_ref);
-		ods_key_t prev_key = NULL;
-		ods_key_t next_key = NULL;
-		if (prev)
-			prev_key = ods_ref_as_obj(t->ods, REC(prev)->key_ref);
-		if (next)
-			next_key = ods_ref_as_obj(t->ods, REC(next)->key_ref);
-		if (prev_key)
-			assert(t->comparator(prev_key, rec_key) <= 0);
-		if (next_key)
-			assert(t->comparator(next_key, rec_key) >= 0);
-		ods_obj_put(prev_key);
-		ods_obj_put(next_key);
-		ods_obj_put(next);
-		ods_obj_put(prev);
-		ods_obj_put(rec_key);
-	}
+#ifdef BXT_DEBUG
+	if (verify_record(t, new_rec, stdout))
+		assert(0 == "Record is not valid");;
 #endif
 	ods_obj_update(entry);
 	ods_obj_put(entry);
@@ -1104,7 +1123,7 @@ static void leaf_split_insert(ods_idx_t idx, bxt_t t, ods_obj_t left,
 	NODE(right)->is_leaf = 1;
 	NODE(right)->parent = NODE(left)->parent;
 
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, left);
 	debug_verify_node(t, right);
 #endif
@@ -1174,7 +1193,7 @@ static void leaf_split_insert(ods_idx_t idx, bxt_t t, ods_obj_t left,
 				j ++;
 			NODE(right)->entries[j] = NODE(left)->entries[i];
 			NODE(left)->entries[i] = ENTRY_INITIALIZER;
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 			assert(NODE(left)->count <= t->udata->order);
 #endif
 			NODE(left)->count--;
@@ -1187,7 +1206,7 @@ static void leaf_split_insert(ods_idx_t idx, bxt_t t, ods_obj_t left,
 		L_ENT(right, ins_idx).tail_ref = ods_obj_ref(new_rec);
 		NODE(right)->count++;
 	}
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, left);
 	debug_verify_node(t, right);
 #endif
@@ -1229,7 +1248,7 @@ static ods_obj_t node_split_insert(ods_idx_t idx, bxt_t t,
 	int count;
 	int midpoint = split_midpoint(t->udata->order);
 
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, left_node);
 	debug_verify_node(t, right_node);
 #endif
@@ -1385,7 +1404,7 @@ static int bxt_insert_with_leaf(ods_idx_t idx, ods_key_t new_key, ods_idx_data_t
 	ods_obj_t parent;
 	ods_obj_t new_rec;
 
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, leaf);
 #endif
 	if (!t->udata->root_ref) {
@@ -1413,6 +1432,9 @@ static int bxt_insert_with_leaf(ods_idx_t idx, ods_key_t new_key, ods_idx_data_t
 		ods_obj_update(new_key);
 		return 0;
 	}
+	/* If the tree is not empty, the leaf cannot be NULL */
+	assert(leaf);
+
 	/* Allocate a record object */
 	new_rec = rec_new(idx, new_key, data, is_dup);
 	if (!new_rec)
@@ -1438,7 +1460,7 @@ static int bxt_insert_with_leaf(ods_idx_t idx, ods_key_t new_key, ods_idx_data_t
 			ods_obj_update(parent);
 			ods_obj_put(parent);
 		}
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 		debug_verify_node(t, leaf);
 #endif
 		ods_atomic_inc(&t->udata->card);
@@ -1492,7 +1514,7 @@ static int bxt_insert_with_leaf(ods_idx_t idx, ods_key_t new_key, ods_idx_data_t
 	ods_obj_put(parent);
 	parent = node_split_insert(idx, t, leaf, new_leaf_key_ref, new_leaf);
  out:
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, leaf);
 	debug_verify_node(t, new_leaf);
 	debug_verify_node(t, parent);
@@ -1795,7 +1817,7 @@ static int combine_right(bxt_t t, ods_obj_t right, int idx, ods_obj_t node)
 		NODE(right)->count ++;
 		idx++;
 	}
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, right);
 	debug_verify_node(t, node);
 #endif
@@ -1826,7 +1848,7 @@ static int combine_left(bxt_t t, ods_obj_t left, ods_obj_t node)
 		NODE(left)->entries[i] = NODE(node)->entries[j];
 		NODE(left)->count++;
 	}
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, left);
 	debug_verify_node(t, node);
 #endif
@@ -1890,7 +1912,7 @@ static void merge_from_left(bxt_t t, ods_obj_t left, ods_obj_t node, int midpoin
 		NODE(left)->count--;
 		NODE(node)->count++;
 	}
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, node);
 	debug_verify_node(t, left);
 #endif
@@ -1923,7 +1945,7 @@ static void merge_from_right(bxt_t t, ods_obj_t right, ods_obj_t node, int midpo
 	for (j = NODE(right)->count; j < NODE(right)->count + count; j++)
 		NODE(right)->entries[j] = ENTRY_INITIALIZER;
 
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, node);
 	debug_verify_node(t, right);
 #endif
@@ -1956,7 +1978,7 @@ static ods_ref_t entry_delete(bxt_t t, ods_obj_t node, ods_obj_t rec, int ent)
 	ods_obj_update(rec);
  next_level:
 	parent = ods_ref_as_obj(t->ods, NODE(node)->parent);
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, node);
 	debug_verify_node(t, parent);
 #endif
@@ -2011,7 +2033,7 @@ static ods_ref_t entry_delete(bxt_t t, ods_obj_t node, ods_obj_t rec, int ent)
 	}
 	node_idx = node_neigh(t, node, &left, &right);
 	count = space(t, left) + space(t, right);
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, left);
 	debug_verify_node(t, right);
 	debug_verify_node(t, node);
@@ -2027,7 +2049,7 @@ static ods_ref_t entry_delete(bxt_t t, ods_obj_t node, ods_obj_t rec, int ent)
 			if (NODE(left)->count > midpoint) {
 				merge_from_left(t, left, node, midpoint);
 			}
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 			debug_verify_node(t, left);
 			debug_verify_node(t, node);
 #endif
@@ -2064,7 +2086,7 @@ static ods_ref_t entry_delete(bxt_t t, ods_obj_t node, ods_obj_t rec, int ent)
 		 * Combining right will always modify the 0-th
 		 * element, therefore a parent fixup is required.
 		 */
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 		assert(NODE(right)->count + (NODE(node)->count - ent) <= t->udata->order);
 #endif
 		combine_right(t, right, ent, node);
@@ -2253,7 +2275,7 @@ static int _iter_begin_unique(bxt_iter_t i)
 		ods_obj_put(i->node);
 	i->ent = 0;
 	i->node = bxt_min_node(t);
-#if ODS_DEBUG
+#ifdef BXT_DEBUG
 	debug_verify_node(t, i->node);
 #endif
 	return i->node ? 0 : ENOENT;
@@ -2273,7 +2295,7 @@ static int _iter_begin(bxt_iter_t i)
 	} else {
 		i->rec = NULL;
 	}
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	if (i->rec)
 		assert(REC(i->rec)->next_ref != 0xFFFFFFFFFFFFFFFF);
 #endif
@@ -2296,7 +2318,7 @@ static int _iter_end_unique(bxt_iter_t i)
 		ods_obj_put(i->node);
 	i->node = bxt_max_node(t);
 	if (i->node) {
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 		debug_verify_node(t, i->node);
 #endif
 		i->ent = NODE(i->node)->count-1;
@@ -2315,7 +2337,7 @@ static int _iter_end(bxt_iter_t i)
 	if (node) {
 		i->ent = NODE(node)->count-1;
 		i->rec = ods_ref_as_obj(t->ods, L_ENT(node, i->ent).tail_ref);
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 		assert(REC(i->rec)->next_ref != 0xFFFFFFFFFFFFFFFF);
 #endif
 		ods_obj_put(node);
@@ -2556,7 +2578,7 @@ static int _iter_next_unique(bxt_iter_t i)
 		ods_obj_put(i->node);
 		i->node = right;
 		i->ent = 0;
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 		if (i->node) {
 			debug_verify_node(t, i->node);
 			assert(REC(i->node)->next_ref != 0xFFFFFFFFFFFFFFFF);
@@ -2575,7 +2597,7 @@ static int _iter_next(bxt_iter_t i)
 
 	if (i->rec) {
 		ods_ref_t next_ref = REC(i->rec)->next_ref;
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 		ods_ref_t rec_ref = ods_obj_ref(i->rec);
 		ods_ref_t prev_ref = REC(i->rec)->prev_ref;
 		assert(next_ref != rec_ref);
@@ -2586,7 +2608,7 @@ static int _iter_next(bxt_iter_t i)
 		next_rec = ods_ref_as_obj(t->ods, next_ref);
 		ods_obj_put(i->rec);
 		i->rec = next_rec;
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 		if (i->rec)
 			assert(REC(i->rec)->next_ref != 0xFFFFFFFFFFFFFFFF);
 #endif
@@ -2646,7 +2668,7 @@ static int _iter_prev(bxt_iter_t i)
 		prev_rec = ods_ref_as_obj(t->ods, REC(i->rec)->prev_ref);
 		ods_obj_put(i->rec);
 		i->rec = prev_rec;
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 		if (i->rec)
 			assert(REC(i->rec)->next_ref != 0xFFFFFFFFFFFFFFFF);
 #endif
@@ -2696,7 +2718,7 @@ static int bxt_iter_pos_set(ods_iter_t oi, const ods_pos_t pos)
 		goto err_0;
 
 	i->ent = POS(obj)->ent;
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	if (i->rec)
 		assert(REC(i->rec)->next_ref != 0xFFFFFFFFFFFFFFFF);
 #endif
@@ -2717,7 +2739,7 @@ static int bxt_iter_pos_get(ods_iter_t oi, ods_pos_t pos)
 
 	if (!i->rec)
 		return ENOENT;
-#ifdef ODS_DEBUG
+#ifdef BXT_DEBUG
 	assert(REC(i->rec)->next_ref != 0xffffffffffffffff);
 #endif
 	if (i->ent > t->udata->order)

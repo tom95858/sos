@@ -640,13 +640,13 @@ int ods_obj_valid(ods_t ods, ods_obj_t obj);
 /**
  * \brief Lock the specified \em lock_id
  *
- * Attempt to lock the specified lock. If the lock is available, the
- * lock is taken and the function returns immediately. If the lock is
- * not available, the function will block and wait until the lock
- * becomes available. The duration of the wait is the current time() +
- * \em wait. If the \em wait parameter is NULL, the function waits
- * forever. The \em wait parameter is a timespec structure as defined
- * in <time.h> as follows:
+ * Attempt to lock the specified lock. If the lock is available, the lock is
+ * taken and the function returns immediately. If the lock is not available,
+ * the function will block and wait until the lock becomes available. The
+ * duration of the wait is an absolute time as specified by the \em wait
+ * parameter. If the \em wait parameter is NULL, the function waits
+ * forever. The \em wait parameter is a timespec structure as defined in
+ * <time.h> as follows:
  *
  *    struct timespec {
  *        time_t tv_sec;
