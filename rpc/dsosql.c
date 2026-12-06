@@ -573,7 +573,8 @@ char *argument_generator(const char *text, int state)
 	}
 
 	/* Return the next name which partially matches from the command list. */
-	while (current_command->args && NULL != (name = current_command->args[arg_index].name)) {
+	assert(current_command->args);
+	while (NULL != (name = current_command->args[arg_index].name)) {
 		arg_index++;
 		if (strncmp(name, text, len) == 0)
 			return (strdup(name));
