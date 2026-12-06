@@ -11,6 +11,7 @@ extern struct dsos_schema_spec * dsos_spec_from_schema(sos_schema_t schema);
 extern struct dsos_schema_spec *dsos_schema_spec_dup(dsos_schema_spec *src_spec);
 extern void dsos_spec_free(struct dsos_schema_spec *spec);
 extern int dsos_part_spec_from_part(dsos_part_spec *spec, sos_part_t part);
+extern void dsos_part_spec_free(dsos_part_spec *spec);
 extern dsos_part_spec *dsos_part_spec_dup(dsos_part_spec *spec);
 extern int dsos_part_spec_copy(dsos_part_spec *dst, dsos_part_spec *src);
 

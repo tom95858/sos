@@ -223,6 +223,12 @@ enomem:
 	return ENOMEM;
 }
 
+void dsos_part_spec_free(dsos_part_spec *spec) {
+	free(spec->path);
+	free(spec->name);
+	free(spec->desc);
+}
+
 dsos_part_spec *dsos_part_spec_dup(dsos_part_spec *src)
 {
 	dsos_part_spec *dst = calloc(1, sizeof *dst);

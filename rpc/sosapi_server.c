@@ -106,20 +106,20 @@ static void __read_directory(void)
 	if (!server_id) {
 		rc = gethostname(hostname, PATH_MAX);
 		if (rc)
-			return;
+			goto out;
 		server_id = hostname;
 	}
 	if (!json_is_object(dir)) {
 		printf("Expected a dictionary, the directory is invalid.\n");
-		return;
+		goto out;
 	}
 	server = json_object_get(dir, server_id);
 	if (!server)
-		return;
+		goto out;
 	if (!json_is_object(server)) {
 		printf("Expected a directory with name %s but the entry value is a %d\n",
 		       server_id, json_typeof(server));
-		return;
+		goto out;
 	}
 	const char *name;
 	json_object_foreach(server, name, entry) {
@@ -142,6 +142,8 @@ static void __read_directory(void)
 		ods_rbn_init(&dir_entry->rbn, dir_entry->name);
 		ods_rbt_ins(&dir_tree, &dir_entry->rbn);
 	}
+ out:
+	json_decref(dir);
 }
 
 struct dsos_session {
@@ -220,7 +222,7 @@ struct dsos_query {
 	uint32_t count;		/* number of objects to return at a time */
 	dsos_container_id cont_id;
 	struct ast *ast;
-	struct ods_rbn rbn;
+	struct ods_rbn rbn;	/* client->query_tree rbn */
 	/*
 	 * Read-ahead: the next batch, built by a read-ahead thread
 	 * after the previous one was returned. Protected by lock.
@@ -286,7 +288,7 @@ static bool_t authenticate_request(struct svc_req *rqstp, const char *op)
 	return TRUE;
 }
 
-static void put_query(struct dsos_query *query);
+static void put_query(struct dsos_session *client, struct dsos_query *query);
 static void put_iter(struct dsos_iter *iter);
 
 /*
@@ -316,8 +318,7 @@ static void session_free(struct dsos_session *client)
 	rbn = ods_rbt_min(&client->query_tree);
 	while (rbn) {
 		struct dsos_query *query = container_of(rbn, struct dsos_query, rbn);
-		ods_rbt_del(&client->query_tree, rbn);
-		put_query(query);
+		put_query(client, query); /* The session reference */
 		rbn = ods_rbt_min(&client->query_tree);
 	}
 
@@ -340,7 +341,9 @@ static void session_free(struct dsos_session *client)
 		ods_rbt_del(&client->part_id_tree, &part->id_rbn);
 		ods_rbt_del(&client->part_name_tree, &part->name_rbn);
 		ods_rbt_del(&client->part_uuid_tree, &part->uuid_rbn);
+		dsos_part_spec_free(&part->spec);
 		sos_part_put(part->part);
+		free(part);
 		rbn = ods_rbt_min(&client->part_id_tree);
 	}
 
@@ -679,6 +682,7 @@ static void put_iter(struct dsos_iter *iter)
 	}
 }
 
+/* Look up query in tree and return with an additional reference */
 static struct dsos_query *get_query(struct dsos_session *client, dsos_query_id query_id)
 {
 	struct dsos_query *query = NULL;
@@ -693,7 +697,7 @@ static struct dsos_query *get_query(struct dsos_session *client, dsos_query_id q
 	return query;
 }
 
-static void put_query(struct dsos_query *query)
+static void put_query(struct dsos_session *client, struct dsos_query *query)
 {
 	if (!query)
 		return;
@@ -703,6 +707,9 @@ static void put_query(struct dsos_query *query)
 				 (char *)&query->ra_res);
 		if (query->ast)
 			ast_destroy(query->ast);
+
+		/* Remove query from query tree */
+		ods_rbt_del(&client->query_tree, &query->rbn);
 		pthread_mutex_destroy(&query->lock);
 		free(query);
 	}
@@ -1020,7 +1027,8 @@ cache_part(struct dsos_session *client, sos_part_t part)
 	if (rbn) {
 		pthread_mutex_unlock(&client->part_tree_lock);
 		sos_part_put(dpart->part);
-		xdr_free((xdrproc_t)xdr_dsos_part_spec, (char *)&dpart->spec);
+		// xdr_free((xdrproc_t)xdr_dsos_part_spec, (char *)&dpart->spec);
+		dsos_part_spec_free(&dpart->spec);
 		free(dpart);
 		return container_of(rbn, struct dsos_part, name_rbn);
 	}
@@ -2172,7 +2180,7 @@ bool_t query_select_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 		query->state = DSOSQ_STATE_BEGIN;
 out_2:
 	pthread_mutex_unlock(&query->lock);
-	put_query(query);
+	put_query(client, query);
 out_1:
 	put_client(client);
 out_0:
@@ -2243,13 +2251,15 @@ static int __make_query_obj_array(struct dsos_session *client, struct ast *ast,
 		sos_part_t part = sos_obj_part(obj);
 		uuid_t uuid;
 		sos_part_uuid(part, uuid);
-		dpart = find_part(client, part_uuid_tree, uuid, uuid_rbn);
+		dpart = cache_part(client, part);
 		if (!dpart) {
-			dpart = cache_part(client, part);
-			if (!dpart)
-				goto out;
+			char err_msg[512];
+			rc = result->error = errno ? errno : EINVAL;
+			snprintf(err_msg, sizeof(err_msg),
+				 "Error %d caching the partition", result->error);
+			result->dsos_query_next_res_u.error_msg = strdup(err_msg);
+			goto out;
 		}
-
 		result->error = 0;
 		entry = &result->dsos_query_next_res_u.result.obj_array.obj_array_val[obj_id++];
 		result->dsos_query_next_res_u.result.obj_array.obj_array_len += 1;
@@ -2272,10 +2282,10 @@ static int __make_query_obj_array(struct dsos_session *client, struct ast *ast,
 		if (ast->result_limit && ast->result_count >= ast->result_limit)
 			rc = ENOENT;
 	}
+out:
 	if (rc)
 		/* The iterator ran out or the limit was reached */
 		*eof = 1;
-out:
 	return result->error;
 err_0:
 	return -1;
@@ -2547,7 +2557,7 @@ static void *query_ra_proc(void *arg)
 			query->ra_state = DSOSQ_RA_READY;
 		}
 		pthread_mutex_unlock(&query->lock);
-		put_query(query);
+		put_query(job->client, query);
 		put_client(job->client);
 		free(job);
 	}
@@ -2639,7 +2649,7 @@ bool_t query_next_1_svc(dsos_container_id cont_id, dsos_query_id query_id, dsos_
 	pthread_mutex_lock(&query->lock);
 	query_next_get(client, query, res, &eof);
 	pthread_mutex_unlock(&query->lock);
-	put_query(query);
+	put_query(client, query);
 out_1:
 	put_client(client);
 out_0:
@@ -2687,7 +2697,7 @@ bool_t query_next2_2_svc(dsos_container_id cont_id, dsos_query_id query_id,
 			? max_count : QUERY_OBJECT_COUNT_MAX;
 	query_next_get(client, query, &res1, &eof);
 	pthread_mutex_unlock(&query->lock);
-	put_query(query);
+	put_query(client, query);
 
 	/* Move the version 1 result into the version 2 result */
 	res->error = res1.error;
@@ -2734,16 +2744,8 @@ bool_t query_destroy_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 		res->dsos_query_destroy_res_u.error_msg = strdup(err_msg);
 		goto out_1;
 	}
-
-	/* Drop the query_tree reference; the query is freed when the
-	 * last request using it releases it. */
-	pthread_mutex_lock(&client->query_tree_lock);
-	if (ods_rbt_find(&client->query_tree, &query->handle) == &query->rbn) {
-		ods_rbt_del(&client->query_tree, &query->rbn);
-		put_query(query);
-	}
-	pthread_mutex_unlock(&client->query_tree_lock);
-	put_query(query);
+	put_query(client, query); /* the get_query reference */
+	put_query(client, query); /* the session reference */
  out_1:
 	put_client(client);
  out_0:
