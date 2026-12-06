@@ -647,8 +647,10 @@ sos_part_t __sos_part_find_by_uuid(sos_t sos, const uuid_t uuid)
 			goto out;
 		sos_part_put(part);
 	}
+	errno = ENOENT;
  out:
 	sos_part_iter_free(iter);
+	/* holding an 'application' reference from the iterator */
 	return part;
 }
 
@@ -1160,6 +1162,7 @@ static sos_part_t __sos_part_by_name(sos_t sos, const char *name)
 	errno = ENOENT;
 	part = NULL;
  out:
+	/* holding an 'application' reference from the iterator */
 	return part;
 }
 
@@ -1182,8 +1185,6 @@ sos_part_t sos_part_by_name(sos_t sos, const char *name)
 	sos_part_t part;
 	pthread_mutex_lock(&sos->lock);
 	part = __sos_part_by_name(sos, name);
-	if (part)
-		sos_part_get(part);
 	pthread_mutex_unlock(&sos->lock);
 	return part;
 }
@@ -1207,8 +1208,6 @@ sos_part_t sos_part_by_uuid(sos_t sos, const uuid_t uuid)
 	sos_part_t part;
 	pthread_mutex_lock(&sos->lock);
 	part = __sos_part_find_by_uuid(sos, uuid);
-	if (part)
-		sos_part_get(part);
 	pthread_mutex_unlock(&sos->lock);
 	return part;
 }

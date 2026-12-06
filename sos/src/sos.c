@@ -1477,8 +1477,10 @@ sos_obj_t __sos_init_obj_no_lock(sos_t sos, sos_schema_t schema, sos_part_t part
 	sos_obj->sos = sos;
 	if (part) {
 		sos_obj->part = sos_part_get(part);
+		assert(sos);
 	} else {
 		sos_obj->part = NULL;
+		assert(!sos);
 	}
 	sos_obj->obj = ods_obj;
 	sos_obj->obj_ref = obj_ref;
@@ -1802,28 +1804,31 @@ static int ref_is_null(sos_obj_ref_t ref)
  */
 sos_obj_t sos_ref_as_obj(sos_t sos, sos_obj_ref_t ref)
 {
+	sos_obj_t sos_obj = NULL;
 	ods_obj_t ods_obj;
 	if (ref_is_null(ref))
 		return NULL;
 
 	sos_part_t part = __sos_part_find_by_uuid(sos, ref.ref.part_uuid);
-	if (!part) {
-		errno = ENOENT;
+	if (!part)
 		return NULL;
-	}
 	ods_obj = ods_ref_as_obj(part->obj_ods, ref.ref.obj);
-	if (!ods_obj) {
-		errno = ENOENT;
-		return NULL;
-	}
+	if (!ods_obj)
+		goto out;
 
 	/* Get the schema id from the SOS object */
-	sos_obj_data_t sos_obj = ods_obj->as.ptr;
-	sos_schema_t schema = sos_schema_by_uuid(sos, sos_obj->schema_uuid);
+	sos_obj_data_t sos_obj_data = ods_obj->as.ptr;
+	sos_schema_t schema = sos_schema_by_uuid(sos, sos_obj_data->schema_uuid);
 	if (!schema)
-		return NULL;
+		goto out;
 
-	return __sos_init_obj(sos, schema, part, ods_obj, ref);
+	sos_obj = __sos_init_obj(sos, schema, part, ods_obj, ref);
+
+ out:
+	/* Put _find_by_uuid reference, __sos_init_obj takes it's own reference */
+	sos_part_put(part);
+
+	return sos_obj;
 }
 
 /**

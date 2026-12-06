@@ -1806,8 +1806,10 @@ sos_schema_t sos_schema_by_uuid(sos_t sos, uuid_t uuid)
 	if (!rbn) {
 		/* Check the internal schema */
 		rbn = ods_rbt_find(&ischema_id_rbt, uuid);
-		if (!rbn)
+		if (!rbn) {
+			errno = ENOENT;
 			return NULL;
+		}
 	}
 	schema = container_of(rbn, struct sos_schema_s, id_rbn);
 	return schema;
