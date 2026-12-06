@@ -207,8 +207,10 @@ ods_obj_t _ods_ref_as_obj(ods_t ods, ods_ref_t ref, const char *func, int line)
 	void *context;
 	void *ptr;
 	ods_obj_t obj;
-	if (!ref || !ods)
+	if (!ref || !ods) {
+		errno = EINVAL;
 		return NULL;
+	}
 
 	ptr = ods->ref_as_ptr(ods, ref, &ref_sz, &context);
 	if (!ptr) {
