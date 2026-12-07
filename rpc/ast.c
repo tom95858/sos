@@ -4,7 +4,9 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdio.h>
-#include <regex.h>
+#include <stdarg.h>
+#include <limits.h>
+#include <inttypes.h>
 #include <assert.h>
 #include <errno.h>
 #include <math.h>
@@ -14,6 +16,7 @@
 #include "sos_priv.h"
 #include "ods_idx_priv.h"
 #include "ast.h"
+#include "dsql_ast.h"
 
 /*
  * ASan cannot run code loaded with RTLD_DEEPBIND (it refuses the
@@ -50,11 +53,12 @@ static void *load_library(const char *library, const char *pfx, const char *sym)
 	return p;
 }
 
-static char *clean_name(const char *name);
-static struct ast_term *ast_parse_expr(struct ast *ast, const char *expr, int *ppos);
-static struct ast_term *ast_parse_expr_term(struct ast *ast, const char *expr, int *ppos);
-static struct ast_term *ast_parse_binop(struct ast *ast, const char *expr, int *ppos);
 static void ast_term_destroy(struct ast *ast, struct ast_term *term);
+struct ast_operator_s;
+static int select_attr_add(struct ast *ast, const char *name,
+			   struct ast_operator_s *op,
+			   struct ast_term_attr *value_attr,
+			   struct ast_term *expr);
 static int64_t bin_cmp(void *a, const void *b, void *arg)
 {
 	struct ast *ast = arg;
@@ -66,41 +70,6 @@ static int64_t group_cmp(void *a, const void *b, void *arg)
 	struct ast *ast = arg;
 	return ast->group_cmp->compare_fn((ods_key_t)a, (ods_key_t)b);
 }
-
-static int is_comparator(enum ast_token_e token)
-{
-	if ((token >= ASTT_LT && token <= ASTT_NE)
-		|| token == ASTT_AND
-		|| token == ASTT_OR)
-		return 1;
-	return 0;
-}
-
-struct ast_key_word_s {
-	const char *key;
-	enum ast_token_e token;
-};
-
-static int key_word_comparator(const void *a_, const void *b_)
-{
-	const char *a = a_;
-	struct ast_key_word_s const *b = b_;
-	return strcasecmp(a, b->key);
-}
-
-static struct ast_key_word_s key_words[] = {
-	{ "and", ASTT_AND },
-	{ "as", ASTT_AS },
-	{ "from", ASTT_FROM },
-	{ "group_by", ASTT_GROUP_BY },
-	{ "limit", ASTT_LIMIT },
-	{ "not", ASTT_NOT },
-	{ "or", ASTT_OR },
-	{ "order_by", ASTT_ORDER_BY },
-	{ "resample", ASTT_RESAMPLE },
-	{ "select", ASTT_SELECT },
-	{ "where", ASTT_WHERE },
-};
 
 static int op_comparator(const void *a_, const void *b_)
 {
@@ -287,8 +256,15 @@ void last_op(struct ast *ast, struct ast_attr_entry_s *ae, size_t count,
 	res_v = sos_value_init(&res_v_, res_obj, ae->res_attr);
 	src_v = sos_value_init(&src_v_, src_obj, ae->src_attr);
 
-	/* Replace the current bin value with the latest value */
-	res_v->data->prim = src_v->data->prim;
+	/*
+	 * Replace the current bin value with the latest value. Copy
+	 * only the attribute's size: the union is larger than most
+	 * types and the attribute may be at the end of the object.
+	 */
+	memcpy(&res_v->data->prim, &src_v->data->prim,
+	       sos_attr_size(ae->res_attr));
+	sos_value_put(src_v);
+	sos_value_put(res_v);
 }
 
 void min_op(struct ast *ast, struct ast_attr_entry_s *ae, size_t count,
@@ -525,8 +501,10 @@ int ast_resample_obj_add(struct ast *ast, sos_obj_t obj)
 		sos_obj_t result_obj = sos_obj_malloc(ast->result_schema);
 		ast_attr_entry_t attr_e;
 		TAILQ_FOREACH(attr_e, &ast->select_list, link) {
-			sos_obj_attr_copy(result_obj, attr_e->res_attr,
-					  obj, attr_e->src_attr);
+			/* Expression entries have no source attribute */
+			if (attr_e->src_attr)
+				sos_obj_attr_copy(result_obj, attr_e->res_attr,
+						  obj, attr_e->src_attr);
 		}
 		TAILQ_FOREACH(attr_e, &ast->select_list, link) {
 			if (attr_e->op)
@@ -595,8 +573,10 @@ int ast_group_obj_add(struct ast *ast, sos_obj_t obj)
 		sos_obj_t result_obj = sos_obj_malloc(ast->result_schema);
 		ast_attr_entry_t attr_e;
 		TAILQ_FOREACH(attr_e, &ast->select_list, link) {
-			sos_obj_attr_copy(result_obj, attr_e->res_attr,
-					  obj, attr_e->src_attr);
+			/* Expression entries have no source attribute */
+			if (attr_e->src_attr)
+				sos_obj_attr_copy(result_obj, attr_e->res_attr,
+						  obj, attr_e->src_attr);
 		}
 		TAILQ_FOREACH(attr_e, &ast->select_list, link) {
 			if (attr_e->op)
@@ -628,571 +608,6 @@ static void ast_enomem(struct ast *ast, int pos)
 	ast->result = ASTP_ENOMEM;
 	ast->pos = pos;
 	snprintf(ast->error_msg, sizeof(ast->error_msg), "Insufficient memory");
-}
-
-/*
- * The 'token_str' pointer returned points to per-thread static storage,
- * valid until the next ast_lex() call on the same thread. The user
- * should strdup this token if it is to be stored. It must be per-thread
- * because dsosd parses the queries of different connections at once.
- */
-enum ast_token_e ast_lex(struct ast *ast, const char *expr, int *ppos,
-			 char **token_val)
-{
-	static __thread char token_str[1024];
-	const char *s = &expr[*ppos];
-	int is_name = 0;
-	int rc;
-
-	if (*ppos >= strlen(expr))
-		return ASTT_EOF;
-	while (isspace(*s)) {
-		s++;
-		*ppos +=1 ;
-	}
-	if (*s == '{') {
-		s++;
-		*ppos +=1 ;
-		while (*s != '}' && *s != '\0') {
-			s++;
-			*ppos +=1 ;
-		}
-		if (*s != '}')
-			return ASTT_EOF;
-		s++;
-		*ppos += 1;
-	}
-	while (isspace(*s)) {
-		s++;
-		*ppos +=1 ;
-	}
-	if (*ppos >= strlen(expr))
-		return ASTT_EOF;
-
-	token_str[0] = '\0';
-	*token_val = token_str;
-
-	/* Explicit Name */
-	if (*s == 'N' && (s[1] == '"' || s[1] == '\'')) {
-		is_name = 1; /* fall through to handle string part */
-		s++;
-		*ppos += 1;
-	}
-
-	/* DQuoted string */
-	if (*s == '\"') {
-		regmatch_t match[2];
-		rc = regexec(&ast->dqstring_re, s, 2, match, REG_EXTENDED);
-		if (rc == 0) {
-			strncpy(token_str,
-				&s[1],			/* skip starting quote */
-				match[0].rm_eo - 1);
-			token_str[match[0].rm_eo - 1] = '\0';
-			*ppos += match[0].rm_eo + 1;	/* skip closing quote */;
-			if (is_name)
-				return ASTT_NAME;
-			return ASTT_DQSTRING;
-		}
-		strncpy(token_str, s, sizeof(token_str));
-		token_str[sizeof(token_str)-1] = '\0';
-		return ASTT_ERR;
-	}
-	/* SQuoted string */
-	if (*s == '\'') {
-		regmatch_t match[2];
-		rc = regexec(&ast->sqstring_re, s, 2, match, REG_EXTENDED);
-		if (rc == 0) {
-			strncpy(token_str,
-				&s[1],			/* skip starting quote */
-				match[0].rm_eo - 1);
-			token_str[match[0].rm_eo-1] = '\0';
-			*ppos += match[0].rm_eo + 1;	/* skip closing quote */;
-			if (is_name)
-				return ASTT_NAME;
-			return ASTT_SQSTRING;
-		}
-		strncpy(token_str, s, sizeof(token_str));
-		token_str[sizeof(token_str)-1] = '\0';
-		return ASTT_ERR;
-	}
-	/* Expression operators */
-	if ((*s == '-' || *s == '+' ||
-	     *s == '*' || *s == '/')
-	    && !isdigit(*s)) {
-		*ppos += 1;
-		token_str[0] = *s;
-		token_str[1] = '\0';
-		switch (*s) {
-		case '-':
-			return ASTT_SUB;
-		case '+':
-			return ASTT_ADD;
-		case '*':
-			return ASTT_ASTERISK;
-		case '/':
-			return ASTT_DIV;
-		}
-	}
-	/* Numbers */
-	if (*s == '-' || *s == '+' || isdigit(*s)) {
-		char number[255];
-		regmatch_t match[2];
-		int i;
-		for (i = 0; i < sizeof(number) - 1
-			     && (isdigit(s[i])
-				 || s[i] == '+' || s[i] == '-'
-				 || s[i] == '.'
-				 || s[i] == 'e' || s[i] == 'E'); i++)
-		{
-			number[i] = s[i];
-		}
-		number[i] = '\0';
-
-		/* Float? */
-		rc = regexec(&ast->float_re, number, 2, match, REG_EXTENDED);
-		if (rc == 0) {
-			strcpy(token_str, number);
-			*ppos += strlen(number);
-			return ASTT_FLOAT;
-		}
-		/* Integer? */
-		rc = regexec(&ast->int_re, number, 2, match, REG_EXTENDED);
-		if (rc == 0) {
-			strcpy(token_str, number);
-			*ppos += strlen(number);
-			return ASTT_INTEGER;
-		}
-		strncpy(token_str, s, sizeof(token_str));
-		token_str[sizeof(token_str)-1] = '\0';
-		return ASTT_ERR;
-	}
-	if (s[0] == '*') {
-		*ppos += 1;
-		token_str[0] = s[0];
-		token_str[1] = '\0';
-		return ASTT_ASTERISK;
-	}
-	if (s[0] == ',') {
-		*ppos += 1;
-		token_str[0] = s[0];
-		token_str[1] = '\0';
-		return ASTT_COMMA;
-	}
-	if (s[0] == '(') {
-		*ppos += 1;
-		token_str[0] = s[0];
-		token_str[1] = '\0';
-		return ASTT_LPAREN;
-	}
-	if (s[0] == ')') {
-		*ppos += 1;
-		token_str[0] = s[0];
-		token_str[1] = '\0';
-		return ASTT_RPAREN;
-	}
-	if (s[0] == '=' && s[1] == '=') {
-		*ppos += 2;
-		strncpy(token_str, s, 2);
-		token_str[2] = '\0';
-		return ASTT_EQ;
-	}
-	if (s[0] == '<') {
-		if (s[1] == '=') {
-			*ppos +=2 ;
-			strncpy(token_str, s, 2);
-			token_str[2] = '\0';
-			return ASTT_LE;
-		}
-		token_str[0] = s[0];
-		token_str[1] = '\0';
-		*ppos += 1;
-		return ASTT_LT;
-	}
-	if (s[0] == '>') {
-		if (s[1] == '=') {
-			*ppos += 2;
-			strncpy(token_str, s, 2);
-			token_str[2] = '\0';
-			return ASTT_GE;
-		}
-		*ppos += 1;
-		token_str[0] = s[0];
-		token_str[1] = '\0';
-		return ASTT_GT;
-	}
-	if (s[0] == '!' && s[1] == '=') {
-		*ppos += 2;
-		strncpy(token_str, s, 2);
-		token_str[2] = '\0';
-		return ASTT_NE;
-	}
-	/* Look for a keyword/attribute */
-	if (isalpha(*s)) {
-		char keyword[255];
-		struct ast_key_word_s *kw;
-		rc = 0;
-		while ((isalnum(*s) || *s == '_' || *s == '$' || *s == '#' || *s == '.')
-		       && rc < sizeof(keyword) - 1) {
-			keyword[rc++] = *s;
-			s++;
-			*ppos += 1;
-		}
-		/* NB: The '(' and ')' are present in some attributes names. This causes
-		 * problems with expression evaluation because we can't tell if the
-		 * parentheses are part of the attribute name or part of an expression.
-		 */
-		if (*s == '(') {
-			while (*s != ')' && *s != '\0' && rc < sizeof(keyword) - 1) {
-				keyword[rc++] = *s;
-				s++;
-				*ppos += 1;
-			}
-			if (*s != ')') {
-				return ASTT_ERR;
-			}
-			keyword[rc++] = *s;
-			s++;
-			*ppos += 1;
-		}
-		keyword[rc] = '\0';
-
-		/* Keywords comparator */
-		kw = bsearch(keyword,
-			     key_words, sizeof(key_words) / sizeof(key_words[0]),
-			     sizeof (struct ast_key_word_s),
-			     key_word_comparator);
-		strcpy(token_str, keyword);
-		if (kw)
-			return kw->token;
-		else
-			return ASTT_NAME;
-	}
-	for (rc = 0; !isspace(*s) && rc < sizeof(token_str) - 1; rc++)
-		token_str[rc] = *s++;
-	token_str[rc] = '\0';
-	return ASTT_ERR;
-}
-
-/*
- * Attribute names may encode a schema name as follows:
- *     <op> '(' <schema_name> '[' <attr_name> ']' ')'
- * If the <attr_name> alone is specified, the default schema is used.
- */
-static enum ast_parse_e parse_attr(struct ast *ast, const char *name, struct ast_term_attr *value_attr)
-{
-	ast_attr_entry_t ae = calloc(1, sizeof *ae);
-	if (!ae) {
-		ast_enomem(ast, 0);
-		return ast->result;
-	}
-	ae->value_attr = value_attr;
-	ae->name = strdup(name);
-	if (!ae->name) {
-		ast_enomem(ast, 0);
-		free(ae);
-		return ast->result;
-	}
-	ae->rank = 0;
-	ae->join_attr_idx = -1;
-	value_attr->entry = ae;
-	TAILQ_INSERT_TAIL(&ast->where_list, ae, link);
-	return 0;
-}
-
-/*
- * Strip off operation name from the attribute name
- */
-static int handle_op(struct ast_attr_entry_s *ae, char **token_str)
-{
-	struct ast_operator_s *op;
-	char *token = *token_str;
-	char *op_name;
-	char *op_delim = strstr(token, "(");
-	if (!op_delim)
-		return 0;
-	/* Strip the operation name and attach it's 'op' function to
-	 * the attribute */
-	op_name = token;
-	*op_delim = '\0';
-
-	/* Operator lookup */
-	op = bsearch(op_name,
-		     operators, sizeof(operators) / sizeof(operators[0]),
-		     sizeof (struct ast_operator_s),
-		     op_comparator);
-	if (!op)
-		return EINVAL;
-
-	ae->op = op;
-
-	/* clean up attribute name */
-	token = strdup(++op_delim);
-	*token_str = token;
-	while (*token != '\0' && *token != ')')
-		token++;
-	*token = '\0';
-	return 0;
-}
-
-static enum ast_parse_e
-parse_expr_attr(struct ast *ast, char *name,
-		struct ast_term_attr *value_attr, struct ast_term *expr_attr)
-{
-	ast_attr_entry_t ae = calloc(1, sizeof *ae);
-	if (!ae) {
-		ast_enomem(ast, 0);
-		return ast->result;
-	}
-	ae->value_attr = value_attr;
-	handle_op(ae, &name);
-	ae->name = strdup(name);
-	if (!ae->name) {
-		ast_enomem(ast, 0);
-		free(ae);
-		return ast->result;
-	}
-
-	ae->expr = expr_attr;
-	ae->rank = 0;
-	ae->join_attr_idx = -1;
-	value_attr->entry = ae;
-	TAILQ_INSERT_TAIL(&ast->select_list, ae, link);
-	return 0;
-}
-
-static struct ast_term *ast_parse_expr_term(struct ast *ast, const char *expr, int *ppos)
-{
-	char *token_str;
-	enum ast_token_e token;
-	struct ast_term *term;
-	enum ast_parse_e err;
-	int rparen;
-	struct ast_term *newb;
-
-	token = ast_lex(ast, expr, ppos, &token_str);
-	switch (token) {
-	case ASTT_LPAREN:
-		rparen = 0;
-		term = ast_parse_expr(ast, expr, ppos);
-		if (!term)
-			return NULL;
-		while (!rparen) {
-			token = ast_lex(ast, expr, ppos, &token_str);
-			switch (token) {
-			case ASTT_RPAREN:
-				return term;
-			case ASTT_ADD:
-			case ASTT_SUB:
-			case ASTT_ASTERISK:
-			case ASTT_DIV:
-				newb = calloc(1, sizeof(*newb));
-				newb->kind = ASTV_EXPR;
-				newb->expr = calloc(1, sizeof(*newb->binop));
-				LIST_INSERT_HEAD(&ast->binop_list, newb->binop, entry);
-				newb->expr->lhs = term;
-				newb->expr->op = token;
-				newb->expr->rhs = ast_parse_expr(ast, expr, ppos);
-				if (ast->result)
-					break;
-				term = newb;
-				break;
-			default:
-				ast->result = ASTP_UNBALANCED_PAREN;
-				ast->pos = *ppos;
-				snprintf(ast->error_msg, sizeof(ast->error_msg),
-					 "Expected ')', but got '%s'", token_str);
-				ast_term_destroy(ast, term);
-				term = NULL;
-				rparen = 1;
-				break;
-			}
-		}
-		break;
-	case ASTT_NAME:	/* Attribute */
-		term = calloc(1, sizeof(*term));
-		if (!term) {
-			ast_enomem(ast, *ppos);
-			break;
-		}
-		term->kind = ASTV_ATTR;
-		term->attr = calloc(1, sizeof(*term->attr));
-		if (!term->attr) {
-			ast_enomem(ast, *ppos);
-			free(term);
-			term = NULL;
-			break;
-		}
-		err = parse_expr_attr(ast, token_str, term->attr, NULL);
-		if (err) {
-			free(term->attr);
-			free(term);
-			term = NULL;
-			break;
-		}
-		break;
-	case ASTT_DQSTRING:
-	case ASTT_SQSTRING:	/* String value */
-		term = calloc(1, sizeof(*term));
-		if (!term) {
-			ast_enomem(ast, *ppos);
-			break;
-		}
-		term->kind = ASTV_CONST;
-		term->value = sos_value_init_const(&term->value_,
-						   SOS_TYPE_CHAR_ARRAY,
-						   token_str,
-						   strlen(token_str));
-		break;
-	case ASTT_INTEGER:
-		term = calloc(1, sizeof(*term));
-		if (!term) {
-			ast_enomem(ast, *ppos);
-			break;
-		}
-		term->kind = ASTV_CONST;
-		term->value = sos_value_init_const(&term->value_, SOS_TYPE_DOUBLE,
-						   strtod(token_str, NULL));
-		break;
-	case ASTT_FLOAT:
-		term = calloc(1, sizeof(*term));
-		if (!term) {
-			ast_enomem(ast, *ppos);
-			break;
-		}
-		term->kind = ASTV_CONST;
-		term->value = sos_value_init_const(&term->value_,
-						   SOS_TYPE_DOUBLE,
-						   strtod(token_str, NULL));
-		break;
-	default:
-		ast->result = ASTP_SYNTAX;
-		ast->pos = *ppos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			 "Unexpected '%s' token in expression at column %d.", token_str, ast->pos);
-		term = NULL;
-	}
-	return term;
-}
-
-/*
- * A term is one of:
- * - string,
- * - integer,
- * - float,
- * - attribute
- */
-static struct ast_term *ast_parse_term(struct ast *ast, const char *expr, int *ppos)
-{
-	char *token_str;
-	enum ast_token_e token;
-	struct ast_term *term;
-	enum ast_parse_e err;
-	int rparen;
-	struct ast_term *newb;
-
-	token = ast_lex(ast, expr, ppos, &token_str);
-	switch (token) {
-	case ASTT_LPAREN:
-		rparen = 0;
-		term = ast_parse_binop(ast, expr, ppos);
-		if (!term)
-			return NULL;
-		while (!rparen) {
-			token = ast_lex(ast, expr, ppos, &token_str);
-			switch (token) {
-			case ASTT_RPAREN:
-				rparen = 1;
-				break;
-			case ASTT_OR:
-			case ASTT_AND:
-			case ASTT_NOT:
-				newb = calloc(1, sizeof(*newb));
-				newb->kind = ASTV_BINOP;
-				newb->binop = calloc(1, sizeof(*newb->binop));
-				LIST_INSERT_HEAD(&ast->binop_list, newb->binop, entry);
-				newb->binop->lhs = term;
-				newb->binop->op = token;
-				newb->binop->rhs = ast_parse_binop(ast, expr, ppos);
-				if (ast->result)
-					break;
-				term = newb;
-				break;
-			default:
-				ast->result = ASTP_UNBALANCED_PAREN;
-				ast->pos = *ppos;
-				snprintf(ast->error_msg, sizeof(ast->error_msg),
-					 "Expected ')', but got '%s'", token_str);
-				ast_term_destroy(ast, term);
-				term = NULL;
-				rparen = 1;
-				break;
-			}
-		}
-		break;
-	case ASTT_NAME:	/* Attribute */
-		term = calloc(1, sizeof(*term));
-		if (!term) {
-			ast_enomem(ast, *ppos);
-			break;
-		}
-		term->kind = ASTV_ATTR;
-		term->attr = calloc(1, sizeof(*term->attr));
-		if (!term->attr) {
-			ast_enomem(ast, *ppos);
-			free(term);
-			term = NULL;
-			break;
-		}
-		err = parse_attr(ast, token_str, term->attr);
-		if (err) {
-			free(term->attr);
-			free(term);
-			term = NULL;
-			break;
-		}
-		break;
-	case ASTT_DQSTRING:
-	case ASTT_SQSTRING:	/* String value */
-		term = calloc(1, sizeof(*term));
-		if (!term) {
-			ast_enomem(ast, *ppos);
-			break;
-		}
-		term->kind = ASTV_CONST;
-		term->value = sos_value_init_const(&term->value_,
-						   SOS_TYPE_CHAR_ARRAY,
-						   token_str,
-						   strlen(token_str));
-		break;
-	case ASTT_INTEGER:
-		term = calloc(1, sizeof(*term));
-		if (!term) {
-			ast_enomem(ast, *ppos);
-			break;
-		}
-		term->kind = ASTV_CONST;
-		term->value = sos_value_init_const(&term->value_, SOS_TYPE_INT64,
-						   strtol(token_str, NULL, 0));
-		break;
-	case ASTT_FLOAT:
-		term = calloc(1, sizeof(*term));
-		if (!term) {
-			ast_enomem(ast, *ppos);
-			break;
-		}
-		term->kind = ASTV_CONST;
-		term->value = sos_value_init_const(&term->value_,
-						   SOS_TYPE_DOUBLE,
-						   strtod(token_str, NULL));
-		break;
-	default:
-		ast->result = ASTP_SYNTAX;
-		ast->pos = *ppos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			 "Unexpected '%s' token in expression at column %d.", token_str, ast->pos);
-		term = NULL;
-	}
-	return term;
 }
 
 /*
@@ -1689,493 +1104,6 @@ static int update_attr_limits(struct ast *ast, struct ast_term *attr_term,
 	return ast->result;
 }
 
-static int is_expr_op(enum ast_token_e token)
-{
-	if ((token >= ASTT_ADD && token <= ASTT_DIV)
-	    || token == ASTT_ASTERISK)
-		return 1;
-	return 0;
-}
-
-/*
- * <term> <op> <term>
- * <op> is one of '+', '-', '*', '/'
- */
-static struct ast_term *ast_parse_expr(struct ast *ast, const char *expr, int *ppos)
-{
-	char *token_str;
-	int next_pos;
-	struct ast_term *term;
-	struct ast_term_binop *binop;
-
-	term = ast_parse_expr_term(ast, expr, ppos);
-	if (term->kind == ASTV_CONST)
-		return term;
-	binop = calloc(1, sizeof(*binop));
-	binop->lhs = term;
-	if (!binop->lhs) {
-		free(binop);
-		return NULL;
-	}
-	/* Check if the user accidentally quoted an attribute name */
-	if (binop->lhs->kind == ASTV_CONST &&
-		binop->lhs->value->type == SOS_TYPE_CHAR_ARRAY) {
-		ast->result = ASTP_SYNTAX;
-		ast->pos = next_pos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			"Attribute names (\"%s\") should not be quoted strings.",
-			binop->lhs->value->data->array.data.char_);
-		ast_term_destroy(ast, binop->lhs);
-		free(binop);
-		return NULL;
-	}
-	next_pos = *ppos;
-	binop->op = ast_lex(ast, expr, &next_pos, &token_str);
-	if (binop->op == ASTT_EOF
-	    || binop->op >= ASTT_KEYWORD) {
-		term = binop->lhs;
-		free(binop);
-		return term;
-	}
-	*ppos = next_pos;
-	if (!is_expr_op(binop->op)) {
-		ast->result = ASTP_SYNTAX;
-		ast->pos = *ppos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			 "Expected '+', '-', '*', or '/', but got '%s'",
-			 token_str);
-		ast_term_destroy(ast, binop->lhs);
-		free(binop);
-		return NULL;
-	}
-
-	switch (binop->op) {
-	case ASTT_ADD:
-	case ASTT_SUB:
-	case ASTT_ASTERISK:
-	case ASTT_DIV:
-	default:
-		/* Can be any term */
-		binop->rhs = ast_parse_expr_term(ast, expr, ppos);
-		break;
-	}
-	if (!binop->rhs) {
-		ast_term_destroy(ast, binop->lhs);
-		free(binop);
-		return NULL;
-	}
-	term = calloc(1, sizeof(*term));
-	term->kind = ASTV_BINOP;
-	term->binop = binop;
-	LIST_INSERT_HEAD(&ast->binop_list, binop, entry);
-
-	return term;
-}
-
-/*
- * <term> <op> <term>
- */
-static struct ast_term *ast_parse_binop(struct ast *ast, const char *expr, int *ppos)
-{
-	char *token_str;
-	int next_pos;
-	struct ast_term *term;
-	struct ast_term_binop *binop = calloc(1, sizeof(*binop));
-	binop->lhs = ast_parse_term(ast, expr, ppos);
-	if (!binop->lhs) {
-		free(binop);
-		return NULL;
-	}
-	/* Check if the user accidentally quoted an attribute name */
-	if (binop->lhs->kind == ASTV_CONST &&
-		binop->lhs->value->type == SOS_TYPE_CHAR_ARRAY) {
-		ast->result = ASTP_SYNTAX;
-		ast->pos = next_pos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			"Attribute names (\"%s\") should not be quoted strings.",
-			binop->lhs->value->data->array.data.char_);
-		ast_term_destroy(ast, binop->lhs);
-		free(binop);
-		return NULL;
-	}
-	next_pos = *ppos;
-	binop->op = ast_lex(ast, expr, &next_pos, &token_str);
-	if (binop->op == ASTT_EOF || binop->op >= ASTT_KEYWORD) {
-		/*
-		 * If lhs is a binop, it's ok, otherwise, it's a
-		 * syntax error
-		 */
-		if (binop->lhs->kind == ASTV_BINOP) {
-			term = binop->lhs;
-			free(binop);
-			return term;
-		} else {
-			ast->result = ASTP_SYNTAX;
-			ast->pos = next_pos;
-			snprintf(ast->error_msg, sizeof(ast->error_msg),
-				"Unexpected token '%s'", token_str);
-			ast_term_destroy(ast, binop->lhs);
-			free(binop);
-			return NULL;
-		}
-	}
-	*ppos = next_pos;
-	if (!is_comparator(binop->op)) {
-		ast->result = ASTP_SYNTAX;
-		ast->pos = *ppos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			"Expected 'and', 'or', '<', '<=', '==', '>=' or '>', but got '%s'", token_str);
-		ast_term_destroy(ast, binop->lhs);
-		free(binop);
-		return NULL;
-	}
-
-	switch (binop->op) {
-	case ASTT_AND:
-	case ASTT_OR:
-	case ASTT_NOT:
-		/* Has to be a binop */
-		binop->rhs = ast_parse_binop(ast, expr, ppos);
-		break;
-	default:
-		/* Can be any term */
-		binop->rhs = ast_parse_term(ast, expr, ppos);
-		break;
-	}
-	if (!binop->rhs) {
-		ast_term_destroy(ast, binop->lhs);
-		free(binop);
-		return NULL;
-	}
-	term = calloc(1, sizeof(*term));
-	term->kind = ASTV_BINOP;
-	term->binop = binop;
-	LIST_INSERT_HEAD(&ast->binop_list, binop, entry);
-
-	return term;
-}
-
-static int parse_as_rename(struct ast *ast, const char *expr, int *ppos, char **expr_name)
-{
-	int next_pos;
-	char *token_str;
-	int token;
-
-	/* Check if the user want's to name this expression */
-	next_pos = *ppos;
-	token = ast_lex(ast, expr, &next_pos, &token_str);
-	if (token == ASTT_AS) {
-		token = ast_lex(ast, expr, &next_pos, &token_str);
-		if (token == ASTT_DQSTRING || token == ASTT_SQSTRING) {
-			free(*expr_name);
-			*expr_name = strdup(token_str);
-			*ppos = next_pos;
-		} else {
-			ast->result = ASTP_SYNTAX;
-			ast->pos = next_pos;
-			snprintf(ast->error_msg, sizeof(ast->error_msg),
-				 "Expected quoted string, but received '%s'",
-				 token_str);
-			return ASTP_SYNTAX;
-		}
-		/* Strip {} decoration */
-		if (expr[*ppos] == '{') {
-			while (expr[*ppos] && expr[*ppos] != '}')
-				(*ppos)++;
-			if (expr[*ppos] != '}')
-				return ASTP_SYNTAX;
-			(*ppos)++;
-		}
-		return 0;
-	}
-	return 0;
-}
-
-int ast_parse_select_clause(struct ast *ast, const char *expr, int *ppos)
-{
-	struct ast_attr_entry_s *ae;
-	char *token_str;
-	char *new_name;
-	enum ast_token_e token;
-	int next_pos = *ppos;
-	struct ast_term *term, *expr_term;
-	enum ast_parse_e err;
-
-	TAILQ_INIT(&ast->select_list);
-
-	for (token = ast_lex(ast, expr, &next_pos, &token_str);
-	     token == ASTT_NAME || token == ASTT_ASTERISK || token == ASTT_LPAREN;
-	     token = ast_lex(ast, expr, &next_pos, &token_str)) {
-		char *expr_name;
-		switch (token) {
-		case ASTT_ASTERISK:
-			term = calloc(1, sizeof(*term));
-			if (!term) {
-				ast_enomem(ast, *ppos);
-				break;
-			}
-			term->kind = ASTV_ATTR;
-			term->attr = calloc(1, sizeof(*term->attr));
-			if (!term->attr) {
-				ast_enomem(ast, *ppos);
-				free(term);
-				goto err;
-			}
-			err = parse_expr_attr(ast, token_str, term->attr, NULL);
-			if (err) {
-				free(term->attr);
-				free(term);
-				ast->result = err;
-				ast->pos = *ppos;
-				snprintf(ast->error_msg, sizeof(ast->error_msg),
-					"Error %d processing token '%s'\n", err, token_str);
-				goto err;
-			}
-			/* Consume the asterisk */
-			*ppos = next_pos;
-			break;
-		default:
-			term = calloc(1, sizeof(*term));
-			if (!term) {
-				ast_enomem(ast, *ppos);
-				break;
-			}
-			term->kind = ASTV_EXPR;
-			term->attr = calloc(1, sizeof(*term->attr));
-			if (!term->attr) {
-				ast_enomem(ast, *ppos);
-				free(term);
-				goto err;
-			}
-			expr_name = clean_name(&expr[*ppos]);
-			expr_term = ast_parse_expr_term(ast, expr, ppos);
-			if (parse_as_rename(ast, expr, ppos, &expr_name))
-				goto err;
-			next_pos = *ppos;
-			err = parse_expr_attr(ast, expr_name, term->attr, expr_term);
-			if (err) {
-				free(term->attr);
-				free(term);
-				ast->result = err;
-				ast->pos = *ppos;
-				snprintf(ast->error_msg, sizeof(ast->error_msg),
-					"Error %d processing token '%s'\n", err, token_str);
-				goto err;
-			}
-		}
-		/* Check for a ',' indicating another name */
-		token = ast_lex(ast, expr, &next_pos, &token_str);
-		if (token != ASTT_COMMA) {
-			/* End of select list, do not consume
-			 * token. This is likely the ASTT_FROM
-			 * token */
-			break;
-		}
-		/*Consume the ',' */
-		*ppos = next_pos;
-	}
- err:
-	return ast->result;
-}
-
-int ast_parse_group_by_clause(struct ast *ast, const char *expr, int *ppos)
-{
-	char *token_str;
-	enum ast_token_e token;
-	int next_pos = *ppos;
-	TAILQ_INIT(&ast->group_list);
-
-	for (token = ast_lex(ast, expr, &next_pos, &token_str);
-	     token == ASTT_NAME;
-	     token = ast_lex(ast, expr, &next_pos, &token_str)) {
-		struct ast_attr_entry_s *ae = calloc(1, sizeof *ae);
-		ae->name = strdup(token_str);
-		*ppos = next_pos;	/* consume this token */
-		TAILQ_INSERT_TAIL(&ast->group_list, ae, link);
-		/* Check for a ',' indicating another name */
-		token = ast_lex(ast, expr, &next_pos, &token_str);
-		if (token != ASTT_COMMA)
-			/* End of attribute name list, do not consume token */
-			break;
-	}
-	ods_rbt_init(&ast->group_tree, group_cmp, ast);
-
-	ast->group_cmp = (struct ods_idx_comparator *)
-		load_library("COMPOUND", "key", "get");
-	if (!ast->group_cmp)
-		return errno;
-
-	return ast->result;
-}
-
-int ast_parse_from_clause(struct ast *ast, const char *expr, int *ppos)
-{
-	char *token_str;
-	enum ast_token_e token;
-	int next_pos = *ppos;
-	TAILQ_INIT(&ast->schema_list);
-
-	/*
-	 * Quoted strings are supported to allow for schema with special
-	 * characters such as '-', '@', etc...
-	 */
-	for (token = ast_lex(ast, expr, &next_pos, &token_str);
-	     token == ASTT_NAME || token == ASTT_DQSTRING || token == ASTT_SQSTRING;
-	     token = ast_lex(ast, expr, &next_pos, &token_str))
-	{
-		struct ast_schema_entry_s *se = calloc(1, sizeof *se);
-		se->name = strdup(token_str);
-		LIST_INIT(&se->join_list);
-		*ppos = next_pos;	/* consume this token */
-		TAILQ_INSERT_TAIL(&ast->schema_list, se, link);
-		/* Check for a ',' indicating another name */
-		token = ast_lex(ast, expr, &next_pos, &token_str);
-		if (token != ASTT_COMMA)
-			/* end of schema name list, do not consume token */
-			break;
-	}
-	return ast->result;
-}
-
-int ast_parse_order_by_clause(struct ast *ast, const char *expr, int *ppos)
-{
-	char *token_str;
-	enum ast_token_e token;
-	struct ast_term *term;
-
-	token = ast_lex(ast, expr, ppos, &token_str);
-	if (token != ASTT_NAME) {
-		ast->result = ASTP_ERROR;
-		ast->pos = *ppos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			 "Expected attribute name but found '%s'", token_str);
-		goto out;
-	}
-	term = calloc(1, sizeof(*term));
-	term->value = calloc(1, sizeof(*term->value));
-	term->kind = ASTV_ATTR;
-	term->attr = calloc(1, sizeof(*term->attr));
-	ast_attr_entry_t ae = calloc(1, sizeof *ae);
-	ae->value_attr = term->attr;
-	ae->name = strdup(token_str);
-	ae->rank = 0;
-	ae->join_attr_idx = -1;
-	term->attr->entry = ae;
-	TAILQ_INSERT_TAIL(&ast->index_list, ae, link);
- out:
-	return ast->result;
-}
-
-int ast_parse_limit_clause(struct ast *ast, const char *expr, int *ppos)
-{
-	char *token_str;
-	enum ast_token_e token;
-	struct ast_term *term;
-
-	token = ast_lex(ast, expr, ppos, &token_str);
-	if (token != ASTT_INTEGER) {
-		ast->result = ASTP_ERROR;
-		ast->pos = *ppos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			 "Expected an integer record count but found '%s' "
-			 "at column %d", token_str, *ppos);
-		goto out;
-	}
-	ast->result_limit = strtol(token_str, NULL, 0);
-	if (ast->result_limit <= 0) {
-		ast->result = ASTP_ERROR;
-		ast->pos = *ppos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			 "The limit result count must be > 0, found '%s' "
-			 "at column %d", token_str, *ppos);
-		goto out;
-	}
- out:
-	return ast->result;
-}
-
-int ast_parse_resample_clause(struct ast *ast, const char *expr, int *ppos)
-{
-	char *token_str;
-	enum ast_token_e token;
-	struct ast_term *term;
-
-	token = ast_lex(ast, expr, ppos, &token_str);
-	if (token != ASTT_INTEGER && token != ASTT_FLOAT) {
-		ast->result = ASTP_ERROR;
-		ast->pos = *ppos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			 "Expected an integer or double valued "
-			 "resample interval but found '%s'", token_str);
-		goto out;
-	}
-	ast->bin_width = strtod(token_str, NULL);
-	if (ast->bin_width <= 0.0) {
-		ast->result = ASTP_ERROR;
-		ast->pos = *ppos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			 "The resample bin width must be > 0.0, found '%s'", token_str);
-		goto out;
-	}
-	ods_rbt_init(&ast->bin_tree, bin_cmp, ast);
- out:
-	return ast->result;
-}
-
-int ast_parse_where_clause(struct ast *ast, const char *expr, int *ppos)
-{
-	char *token_str;
-	enum ast_token_e token;
-	struct ast_term *newb;
-	int next_pos;
-
-	/* A where clause has at least one binary op */
-	ast->where = ast_parse_binop(ast, expr, ppos);
-	if (ast->result)
-		return ast->result;
-	/*
-	 * Subsequent binary ops becomes the RHS of another
-	 * binary op that then becomes the root of the AST.
-	 */
-	next_pos = *ppos;
-	for (token = ast_lex(ast, expr, &next_pos, &token_str);
-	     is_comparator(token);
-	     token = ast_lex(ast, expr, &next_pos, &token_str)) {
-		*ppos = next_pos;
-		newb = calloc(1, sizeof(*newb));
-		newb->kind = ASTV_BINOP;
-		newb->binop = calloc(1, sizeof(*newb->binop));
-		LIST_INSERT_HEAD(&ast->binop_list, newb->binop, entry);
-		newb->binop->lhs = ast->where;
-		newb->binop->op = token;
-		switch (token) {
-		case ASTT_OR:
-		case ASTT_AND:
-		case ASTT_NOT:
-			newb->binop->rhs = ast_parse_binop(ast, expr, &next_pos);
-			break;
-		default:
-			newb->binop->rhs = ast_parse_term(ast, expr, &next_pos);
-			break;
-		}
-		if (ast->result)
-			break;
-		*ppos = next_pos;
-		ast->where = newb;
-	}
-	if ((ast->result == 0) && (token == ASTT_ERR)) {
-		/*
-		 * If we exited the loop due to a bad token, report the
-		 * error, but don't squash an earlier error.
-		 */
-		ast->result = ASTP_SYNTAX;
-		ast->pos = *ppos;
-		snprintf(ast->error_msg, sizeof(ast->error_msg),
-			"Unexpected token '%s' in where clause.", token_str);
-	}
-	return ast->result;
-}
-
 static struct ast_attr_entry_s
 *attr_alloc(sos_attr_t sos_attr, struct ast_schema_entry_s *schema_e)
 {
@@ -2186,94 +1114,6 @@ static struct ast_attr_entry_s
 	ae->name = strdup(sos_attr_name(sos_attr));
 	ae->schema = schema_e;
 	return ae;
-}
-
-static const char *skip_space(const char *s)
-{
-	while (isspace(*s))
-		s++;
-	if (*s == '\0')
-		return NULL;
-	return s;
-}
-
-static char *clean_name(const char *name)
-{
-	int is_expr = 0;	/* Determines whether whitespace terminates a token */
-	char res_name[1024];
-	const char *s = name;
-	char *res = res_name;
-	/* strip leading whitespace */
-	s = skip_space(s);
-	if (!s)
-		return NULL;
-	if (*s == '(')
-		is_expr = 1;
-
-	while (*s != ',' && *s != '\0') {
-		switch (*s) {
-		case '(':
-			*res++ = '_';
-			break;
-		case ')':
-			*res++ = '_';
-			break;
-		case '$':
-			*res++ = '_';
-			break;
-		case '#':
-			*res++ = '_';
-			break;
-		case '.':
-			*res++ = '_';
-			break;
-		case '%':
-			*res++ = '_';
-			break;
-		case '/':
-			*res++ = 'D';
-			*res++ = 'I';
-			*res++ = 'V';
-			break;
-		case '*':
-			*res++ = 'M';
-			*res++ = 'U';
-			*res++ = 'L';
-			break;
-		case '+':
-			*res++ = 'A';
-			*res++ = 'D';
-			*res++ = 'D';
-			break;
-		case '-':
-			*res++ = 'S';
-			*res++ = 'U';
-			*res++ = 'B';
-			break;
-		case '{':
-			/* Skip column formatting decoration */
-			while (*s != '}' && *s != '\0')
-				s++;
-			if (*s != '}')
-				return NULL;
-			break;
-		default:
-			if (isspace(*s)) {
-				if (is_expr) {
-					*res++ = '_';
-					break;
-				} else {
-					goto out;
-				}
-			}
-			*res++ = *s;
-			break;
-		}
-		s++;
-	}
-out:
-	*res = '\0';
-	return strdup(res_name);
 }
 
 static int __resolve_sos_entities(struct ast *ast)
@@ -2322,30 +1162,15 @@ static int __resolve_sos_entities(struct ast *ast)
 			     attr; attr = sos_schema_attr_next(attr)) {
 				if (sos_attr_type(attr) == SOS_TYPE_JOIN)
 					continue;
-				term = calloc(1, sizeof(*term));
-				if (!term) {
-					assert(0 == "OOM");
-					break;
-				}
-				term->attr = calloc(1, sizeof(*term->attr));
-				if (!term->attr) {
-					free(term);
-					ast->result = ENOMEM;
-					snprintf(ast->error_msg, sizeof(ast->error_msg),
-						 "Out of memroy processing '%s'",
-						 attr_e->name);
+				struct ast_term_attr *value_attr =
+					calloc(1, sizeof(*value_attr));
+				if (!value_attr) {
+					ast_enomem(ast, 0);
 					return ast->result;
 				}
-				char *attr_name = strdup(sos_attr_name(attr));
-				err = parse_expr_attr(ast, attr_name,
-						      term->attr, NULL);
-				if (err) {
-					free(term->attr);
-					free(term);
-					ast->result = err;
-					snprintf(ast->error_msg, sizeof(ast->error_msg),
-						 "Error %d processing token '%s'\n",
-						 err, attr_e->name);
+				if (select_attr_add(ast, sos_attr_name(attr), NULL,
+						    value_attr, NULL)) {
+					free(value_attr);
 					return ast->result;
 				}
 			}
@@ -2392,10 +1217,13 @@ static int __resolve_sos_entities(struct ast *ast)
 				 attr_e->name);
 			return ast->result;
 		}
-		if (attr_e->op) {
-			sprintf(res_name, "%s_%s", attr_e->op->key, attr_e->name);
+		if (attr_e->res_name) {
+			snprintf(res_name, sizeof(res_name), "%s", attr_e->res_name);
+		} else if (attr_e->op) {
+			snprintf(res_name, sizeof(res_name), "%s_%s",
+				 attr_e->op->key, attr_e->name);
 		} else {
-			sprintf(res_name, "%s", attr_e->name);
+			snprintf(res_name, sizeof(res_name), "%s", attr_e->name);
 		}
 		if (sos_attr_type(attr_e->src_attr) == SOS_TYPE_JOIN) {
 			ast->result = ASTP_BAD_ATTR_TYPE;
@@ -2741,88 +1569,718 @@ static int __resolve_sos_entities(struct ast *ast)
 }
 
 /*
- * select <select-clause> from <from-clase> where <where-clause> order_by <order-by-clause>
+ * Translate a parsed DSOS/QL query (struct dsql_query, see dsql_ast.h)
+ * into the ast_term trees and attribute lists used to plan and
+ * evaluate the query. Syntax is checked by dsql_parse(); the code
+ * below checks what the evaluator supports and resolves nothing
+ * against the container, that is done by __resolve_sos_entities().
+ */
+struct ast_xlate {
+	struct ast *ast;
+	const char *text;	/* query text, for error positions */
+};
+
+/* Convert a 1-based line/column to an offset in the query text */
+static int loc_offset(const char *text, int line, int column)
+{
+	int off = 0;
+
+	while (line > 1 && text[off] != '\0') {
+		if (text[off] == '\n')
+			line--;
+		off++;
+	}
+	if (column > 1)
+		off += column - 1;
+	return off;
+}
+
+static void ast_error(struct ast_xlate *x, enum ast_parse_e err,
+		      const struct dsql_loc *loc, const char *fmt, ...)
+	__attribute__ ((format (printf, 4, 5)));
+static void ast_error(struct ast_xlate *x, enum ast_parse_e err,
+		      const struct dsql_loc *loc, const char *fmt, ...)
+{
+	struct ast *ast = x->ast;
+	va_list ap;
+	int len;
+
+	if (ast->result)
+		return;		/* keep the first error */
+	ast->result = err;
+	va_start(ap, fmt);
+	len = vsnprintf(ast->error_msg, sizeof(ast->error_msg), fmt, ap);
+	va_end(ap);
+	if (loc) {
+		ast->pos = loc_offset(x->text, loc->first_line,
+				      loc->first_column);
+		if (len >= 0 && len < sizeof(ast->error_msg))
+			snprintf(&ast->error_msg[len],
+				 sizeof(ast->error_msg) - len,
+				 " at line %d, column %d.",
+				 loc->first_line, loc->first_column);
+	} else {
+		ast->pos = 0;
+	}
+}
+
+static struct ast_term *term_alloc(struct ast_xlate *x,
+				   enum ast_value_kind_e kind,
+				   const struct dsql_loc *loc)
+{
+	struct ast_term *term = calloc(1, sizeof(*term));
+	if (!term) {
+		ast_enomem(x->ast, 0);
+		return NULL;
+	}
+	term->kind = kind;
+	switch (kind) {
+	case ASTV_ATTR:
+		term->attr = calloc(1, sizeof(*term->attr));
+		if (!term->attr)
+			goto enomem;
+		break;
+	case ASTV_BINOP:
+	case ASTV_EXPR:
+		term->binop = calloc(1, sizeof(*term->binop));
+		if (!term->binop)
+			goto enomem;
+		break;
+	case ASTV_CONST:
+		break;
+	}
+	return term;
+ enomem:
+	free(term);
+	ast_enomem(x->ast, 0);
+	return NULL;
+}
+
+static struct ast_term *const_term(struct ast_xlate *x,
+				   const struct dsql_node *n, int in_select)
+{
+	struct ast_term *term = term_alloc(x, ASTV_CONST, &n->loc);
+	if (!term)
+		return NULL;
+	switch (n->kind) {
+	case DSQL_N_INT:
+		/*
+		 * Arithmetic in the select list is done in double,
+		 * comparisons in the where clause keep the integer and
+		 * update_attr_limits() casts it to the attribute type.
+		 */
+		if (in_select)
+			term->value = sos_value_init_const(&term->value_,
+							   SOS_TYPE_DOUBLE,
+							   (double)n->ival);
+		else
+			term->value = sos_value_init_const(&term->value_,
+							   SOS_TYPE_INT64,
+							   n->ival);
+		break;
+	case DSQL_N_FLOAT:
+		term->value = sos_value_init_const(&term->value_,
+						   SOS_TYPE_DOUBLE, n->fval);
+		break;
+	case DSQL_N_STRING:
+		term->value = sos_value_init_const(&term->value_,
+						   SOS_TYPE_CHAR_ARRAY,
+						   n->str, (int)strlen(n->str));
+		break;
+	default:
+		assert(0 == "not a constant");
+	}
+	return term;
+}
+
+/*
+ * Add an attribute referenced in the where clause to the where_list
+ */
+static int where_attr_add(struct ast *ast, const char *name,
+			  struct ast_term_attr *value_attr)
+{
+	ast_attr_entry_t ae = calloc(1, sizeof *ae);
+	if (!ae)
+		goto enomem;
+	ae->name = strdup(name);
+	if (!ae->name)
+		goto enomem;
+	ae->value_attr = value_attr;
+	ae->rank = 0;
+	ae->join_attr_idx = -1;
+	value_attr->entry = ae;
+	TAILQ_INSERT_TAIL(&ast->where_list, ae, link);
+	return 0;
+ enomem:
+	free(ae);
+	ast_enomem(ast, 0);
+	return ast->result;
+}
+
+/*
+ * Add an entry to the select_list. If expr is NULL, the entry copies
+ * (or, with 'op', aggregates) the source attribute 'name'. Otherwise
+ * the entry is a result column named 'name' whose value is 'expr'.
+ */
+static int select_attr_add(struct ast *ast, const char *name,
+			   struct ast_operator_s *op,
+			   struct ast_term_attr *value_attr,
+			   struct ast_term *expr)
+{
+	ast_attr_entry_t ae = calloc(1, sizeof *ae);
+	if (!ae)
+		goto enomem;
+	ae->name = strdup(name);
+	if (!ae->name)
+		goto enomem;
+	ae->op = op;
+	ae->value_attr = value_attr;
+	ae->expr = expr;
+	ae->rank = 0;
+	ae->join_attr_idx = -1;
+	value_attr->entry = ae;
+	TAILQ_INSERT_TAIL(&ast->select_list, ae, link);
+	return 0;
+ enomem:
+	free(ae);
+	ast_enomem(ast, 0);
+	return ast->result;
+}
+
+static struct ast_operator_s *op_find(const char *name)
+{
+	return bsearch(name, operators,
+		       sizeof(operators) / sizeof(operators[0]),
+		       sizeof(struct ast_operator_s), op_comparator);
+}
+
+static enum ast_token_e xlate_op(enum dsql_op op)
+{
+	switch (op) {
+	case DSQL_OP_ADD:	return ASTT_ADD;
+	case DSQL_OP_SUB:	return ASTT_SUB;
+	case DSQL_OP_MUL:	return ASTT_ASTERISK;
+	case DSQL_OP_DIV:	return ASTT_DIV;
+	case DSQL_OP_LT:	return ASTT_LT;
+	case DSQL_OP_LE:	return ASTT_LE;
+	case DSQL_OP_EQ:	return ASTT_EQ;
+	case DSQL_OP_GE:	return ASTT_GE;
+	case DSQL_OP_GT:	return ASTT_GT;
+	case DSQL_OP_NE:	return ASTT_NE;
+	case DSQL_OP_AND:	return ASTT_AND;
+	case DSQL_OP_OR:	return ASTT_OR;
+	case DSQL_OP_NOT:	return ASTT_NOT;
+	case DSQL_OP_NEG:	break;
+	}
+	return ASTT_ERR;
+}
+
+/* The comparison that holds when the operands are swapped */
+static enum ast_token_e mirror_op(enum ast_token_e op)
+{
+	switch (op) {
+	case ASTT_LT:	return ASTT_GT;
+	case ASTT_LE:	return ASTT_GE;
+	case ASTT_GE:	return ASTT_LE;
+	case ASTT_GT:	return ASTT_LT;
+	default:	return op;
+	}
+}
+
+/*
+ * A value in the select list: attributes, aggregates such as
+ * avg(x), numeric constants and arithmetic on them. Every attribute
+ * reached adds an entry to the select_list so that it is resolved.
+ */
+static struct ast_term *select_value(struct ast_xlate *x,
+				     const struct dsql_node *n)
+{
+	struct ast_operator_s *op = NULL;
+	struct ast_term *term, *lhs, *rhs;
+	const char *name;
+
+	switch (n->kind) {
+	case DSQL_N_INT:
+	case DSQL_N_FLOAT:
+		return const_term(x, n, 1);
+	case DSQL_N_STRING:
+		ast_error(x, ASTP_BAD_CONST_TYPE, &n->loc,
+			  "The string '%s' is not allowed in the select list",
+			  n->str);
+		return NULL;
+	case DSQL_N_NAME:
+		name = n->str;
+		goto attr;
+	case DSQL_N_CALL:
+		op = op_find(n->call.name);
+		if (!op) {
+			ast_error(x, ASTP_BAD_OP_NAME, &n->loc,
+				  "Unknown function '%s'", n->call.name);
+			return NULL;
+		}
+		if (n->call.argc != 1 || n->call.args->kind != DSQL_N_NAME) {
+			ast_error(x, ASTP_SYNTAX, &n->loc,
+				  "The function '%s' takes one attribute name",
+				  n->call.name);
+			return NULL;
+		}
+		name = n->call.args->str;
+		goto attr;
+	case DSQL_N_UNOP:
+		if (n->unop.op != DSQL_OP_NEG)
+			break;
+		/* -x is computed as 0 - x */
+		term = term_alloc(x, ASTV_EXPR, &n->loc);
+		if (!term)
+			return NULL;
+		lhs = term_alloc(x, ASTV_CONST, &n->loc);
+		rhs = select_value(x, n->unop.operand);
+		if (!lhs || !rhs) {
+			free(lhs);
+			ast_term_destroy(x->ast, rhs);
+			ast_term_destroy(x->ast, term);
+			return NULL;
+		}
+		lhs->value = sos_value_init_const(&lhs->value_,
+						  SOS_TYPE_DOUBLE, 0.0);
+		term->expr->lhs = lhs;
+		term->expr->op = ASTT_SUB;
+		term->expr->rhs = rhs;
+		return term;
+	case DSQL_N_BINOP:
+		switch (n->binop.op) {
+		case DSQL_OP_ADD:
+		case DSQL_OP_SUB:
+		case DSQL_OP_MUL:
+		case DSQL_OP_DIV:
+			break;
+		default:
+			goto bad;
+		}
+		term = term_alloc(x, ASTV_EXPR, &n->loc);
+		if (!term)
+			return NULL;
+		term->expr->op = xlate_op(n->binop.op);
+		term->expr->lhs = select_value(x, n->binop.lhs);
+		if (term->expr->lhs)
+			term->expr->rhs = select_value(x, n->binop.rhs);
+		if (!term->expr->rhs) {
+			ast_term_destroy(x->ast, term);
+			return NULL;
+		}
+		return term;
+	default:
+		break;
+	}
+ bad:
+	ast_error(x, ASTP_SYNTAX, &n->loc,
+		  "Unsupported expression in the select list");
+	return NULL;
+ attr:
+	term = term_alloc(x, ASTV_ATTR, &n->loc);
+	if (!term)
+		return NULL;
+	if (select_attr_add(x->ast, name, op, term->attr, NULL)) {
+		free(term->attr);
+		free(term);
+		return NULL;
+	}
+	return term;
+}
+
+/*
+ * Append s to the column name in buf, replacing the characters that
+ * are not allowed in an attribute name the same way the hand-written
+ * parser did.
+ */
+static void name_cat(char *buf, size_t size, const char *s)
+{
+	size_t len = strlen(buf);
+
+	for (; *s && len + 4 < size; s++) {
+		const char *r = NULL;
+		switch (*s) {
+		case '(': case ')': case '$': case '#': case '.': case '%':
+			r = "_";
+			break;
+		case '/':
+			r = "DIV";
+			break;
+		case '*':
+			r = "MUL";
+			break;
+		case '+':
+			r = "ADD";
+			break;
+		case '-':
+			r = "SUB";
+			break;
+		default:
+			if (isspace(*s))
+				r = "_";
+			break;
+		}
+		if (r) {
+			strcpy(&buf[len], r);
+			len += strlen(r);
+		} else {
+			buf[len++] = *s;
+			buf[len] = '\0';
+		}
+	}
+}
+
+/*
+ * The default column name of a select list expression, e.g. 'x',
+ * 'avg_x_' for avg(x) and '_x_ADD_y_' for (x + y), the names the
+ * hand-written parser derived from the text of the expression.
+ */
+static void expr_name(char *buf, size_t size, const struct dsql_node *n)
+{
+	const struct dsql_node *a;
+	char num[64];
+
+	switch (n->kind) {
+	case DSQL_N_INT:
+		snprintf(num, sizeof(num), "%" PRId64, n->ival);
+		name_cat(buf, size, num);
+		break;
+	case DSQL_N_FLOAT:
+		snprintf(num, sizeof(num), "%g", n->fval);
+		name_cat(buf, size, num);
+		break;
+	case DSQL_N_STRING:
+	case DSQL_N_NAME:
+		name_cat(buf, size, n->str);
+		break;
+	case DSQL_N_STAR:
+		name_cat(buf, size, "*");
+		break;
+	case DSQL_N_CALL:
+		name_cat(buf, size, n->call.name);
+		name_cat(buf, size, "(");
+		for (a = n->call.args; a; a = a->next) {
+			expr_name(buf, size, a);
+			if (a->next)
+				name_cat(buf, size, ",");
+		}
+		name_cat(buf, size, ")");
+		break;
+	case DSQL_N_UNOP:
+		/* Only negation reaches here, the rest are boolean */
+		name_cat(buf, size, "-");
+		expr_name(buf, size, n->unop.operand);
+		break;
+	case DSQL_N_BINOP:
+		name_cat(buf, size, "(");
+		expr_name(buf, size, n->binop.lhs);
+		name_cat(buf, size, " ");
+		name_cat(buf, size, dsql_op_str(n->binop.op));
+		name_cat(buf, size, " ");
+		expr_name(buf, size, n->binop.rhs);
+		name_cat(buf, size, ")");
+		break;
+	}
+}
+
+static int xlate_select(struct ast_xlate *x, const struct dsql_query *q)
+{
+	struct ast *ast = x->ast;
+	const struct dsql_select_item *si;
+	struct ast_term_attr *value_attr;
+	struct ast_term *expr;
+	char name[256];
+
+	for (si = q->select; si; si = si->next) {
+		value_attr = calloc(1, sizeof(*value_attr));
+		if (!value_attr) {
+			ast_enomem(ast, 0);
+			return ast->result;
+		}
+		if (si->expr->kind == DSQL_N_STAR) {
+			/* Expanded by __resolve_sos_entities() */
+			if (select_attr_add(ast, "*", NULL, value_attr, NULL))
+				goto err;
+			continue;
+		}
+		expr = select_value(x, si->expr);
+		if (!expr)
+			goto err;
+		if (expr->kind == ASTV_ATTR) {
+			/*
+			 * An attribute or an aggregate such as avg(x):
+			 * the entry select_value() added is the result
+			 * column, named by the alias if there is one.
+			 */
+			ast_attr_entry_t ae = expr->attr->entry;
+			free(value_attr);
+			free(expr);	/* ae->value_attr is still in use */
+			if (si->alias) {
+				ae->res_name = strdup(si->alias);
+				if (!ae->res_name) {
+					ast_enomem(ast, 0);
+					return ast->result;
+				}
+			}
+			continue;
+		}
+		if (si->alias) {
+			snprintf(name, sizeof(name), "%s", si->alias);
+		} else {
+			name[0] = '\0';
+			expr_name(name, sizeof(name), si->expr);
+		}
+		if (select_attr_add(ast, name, NULL, value_attr, expr)) {
+			ast_term_destroy(ast, expr);
+			goto err;
+		}
+	}
+	return 0;
+ err:
+	free(value_attr);
+	return ast->result;
+}
+
+/* An operand of a comparison in the where clause */
+static struct ast_term *where_value(struct ast_xlate *x,
+				    const struct dsql_node *n)
+{
+	struct ast_term *term;
+
+	switch (n->kind) {
+	case DSQL_N_INT:
+	case DSQL_N_FLOAT:
+	case DSQL_N_STRING:
+		return const_term(x, n, 0);
+	case DSQL_N_NAME:
+		term = term_alloc(x, ASTV_ATTR, &n->loc);
+		if (!term)
+			return NULL;
+		if (where_attr_add(x->ast, n->str, term->attr)) {
+			free(term->attr);
+			free(term);
+			return NULL;
+		}
+		return term;
+	default:
+		ast_error(x, ASTP_SYNTAX, &n->loc,
+			  "A comparison in the where clause must be between "
+			  "an attribute and a constant or another attribute");
+		return NULL;
+	}
+}
+
+static struct ast_term *where_cond(struct ast_xlate *x,
+				   const struct dsql_node *n)
+{
+	struct ast *ast = x->ast;
+	struct ast_term *term, *lhs = NULL, *rhs = NULL;
+	enum ast_token_e op;
+
+	if (n->kind == DSQL_N_UNOP && n->unop.op == DSQL_OP_NOT) {
+		/*
+		 * The evaluator's NOT is binary, 'lhs and not rhs', so
+		 * 'not x' is 'true and not x'
+		 */
+		lhs = term_alloc(x, ASTV_CONST, &n->loc);
+		if (!lhs)
+			return NULL;
+		lhs->value = sos_value_init_const(&lhs->value_,
+						  SOS_TYPE_INT32, 1);
+		rhs = where_cond(x, n->unop.operand);
+		op = ASTT_NOT;
+	} else if (n->kind == DSQL_N_BINOP
+		   && (n->binop.op == DSQL_OP_AND
+		       || n->binop.op == DSQL_OP_OR)) {
+		lhs = where_cond(x, n->binop.lhs);
+		if (lhs)
+			rhs = where_cond(x, n->binop.rhs);
+		op = xlate_op(n->binop.op);
+	} else if (n->kind == DSQL_N_BINOP
+		   && n->binop.op >= DSQL_OP_LT
+		   && n->binop.op <= DSQL_OP_NE) {
+		lhs = where_value(x, n->binop.lhs);
+		if (lhs)
+			rhs = where_value(x, n->binop.rhs);
+		op = xlate_op(n->binop.op);
+		if (lhs && lhs->kind == ASTV_CONST
+		    && lhs->value->type == SOS_TYPE_CHAR_ARRAY
+		    && rhs && rhs->kind == ASTV_CONST) {
+			ast_error(x, ASTP_SYNTAX, &n->binop.lhs->loc,
+				  "Attribute names (\"%s\") should not be "
+				  "quoted strings.", n->binop.lhs->str);
+			goto err;
+		}
+		/* Keep the attribute on the left, e.g. 5 < x is x > 5 */
+		if (lhs && rhs && lhs->kind == ASTV_CONST
+		    && rhs->kind == ASTV_ATTR) {
+			term = lhs;
+			lhs = rhs;
+			rhs = term;
+			op = mirror_op(op);
+		}
+	} else {
+		ast_error(x, ASTP_SYNTAX, &n->loc,
+			  "Expected a comparison in the where clause");
+		return NULL;
+	}
+	if (!lhs || !rhs)
+		goto err;
+	term = term_alloc(x, ASTV_BINOP, &n->loc);
+	if (!term)
+		goto err;
+	term->binop->lhs = lhs;
+	term->binop->op = op;
+	term->binop->rhs = rhs;
+	LIST_INSERT_HEAD(&ast->binop_list, term->binop, entry);
+	return term;
+ err:
+	ast_term_destroy(ast, lhs);
+	ast_term_destroy(ast, rhs);
+	return NULL;
+}
+
+static int xlate_from(struct ast_xlate *x, const struct dsql_query *q)
+{
+	struct ast *ast = x->ast;
+	const struct dsql_ident *id;
+
+	for (id = q->from; id; id = id->next) {
+		struct ast_schema_entry_s *se = calloc(1, sizeof *se);
+		if (!se || !(se->name = strdup(id->name))) {
+			free(se);
+			ast_enomem(ast, 0);
+			return ast->result;
+		}
+		LIST_INIT(&se->join_list);
+		TAILQ_INSERT_TAIL(&ast->schema_list, se, link);
+	}
+	return 0;
+}
+
+static int xlate_group_by(struct ast_xlate *x, const struct dsql_query *q)
+{
+	struct ast *ast = x->ast;
+	const struct dsql_ident *id;
+
+	for (id = q->group_by; id; id = id->next) {
+		struct ast_attr_entry_s *ae = calloc(1, sizeof *ae);
+		if (!ae || !(ae->name = strdup(id->name))) {
+			free(ae);
+			ast_enomem(ast, 0);
+			return ast->result;
+		}
+		TAILQ_INSERT_TAIL(&ast->group_list, ae, link);
+	}
+	ods_rbt_init(&ast->group_tree, group_cmp, ast);
+	ast->group_cmp = (struct ods_idx_comparator *)
+		load_library("COMPOUND", "key", "get");
+	if (!ast->group_cmp) {
+		ast_error(x, ASTP_ERROR, NULL,
+			  "The COMPOUND key library could not be loaded");
+		return ast->result;
+	}
+	return 0;
+}
+
+static int xlate_order_by(struct ast_xlate *x, const struct dsql_query *q)
+{
+	struct ast *ast = x->ast;
+	struct ast_term_attr *value_attr;
+	ast_attr_entry_t ae;
+
+	value_attr = calloc(1, sizeof(*value_attr));
+	ae = calloc(1, sizeof *ae);
+	if (!value_attr || !ae || !(ae->name = strdup(q->order_by->name))) {
+		free(value_attr);
+		free(ae);
+		ast_enomem(ast, 0);
+		return ast->result;
+	}
+	ae->value_attr = value_attr;
+	ae->rank = 0;
+	ae->join_attr_idx = -1;
+	value_attr->entry = ae;
+	TAILQ_INSERT_TAIL(&ast->index_list, ae, link);
+	return 0;
+}
+
+static int ast_xlate_query(struct ast_xlate *x, const struct dsql_query *q)
+{
+	struct ast *ast = x->ast;
+
+	if (xlate_from(x, q))
+		return ast->result;
+	if (xlate_select(x, q))
+		return ast->result;
+	if (q->where) {
+		ast->where = where_cond(x, q->where);
+		if (!ast->where)
+			return ast->result;
+	}
+	if (q->group_by && xlate_group_by(x, q))
+		return ast->result;
+	if (q->order_by && xlate_order_by(x, q))
+		return ast->result;
+	if (q->has_limit) {
+		if (q->limit > INT_MAX) {
+			ast_error(x, ASTP_ERROR, NULL,
+				  "The limit result count must be <= %d",
+				  INT_MAX);
+			return ast->result;
+		}
+		ast->result_limit = (int)q->limit;
+	}
+	if (q->has_resample) {
+		ast->bin_width = q->resample;
+		ods_rbt_init(&ast->bin_tree, bin_cmp, ast);
+	}
+	return 0;
+}
+
+/*
+ * select <select-clause> from <from-clause> where <where-clause> order_by <order-by-clause>
  *
  * The <select-clause> is a comma-separated list of attributes from the schema in the <from-clause>
  * The <from-clause> specifies the schema from which attributes are gathered.
  * The <where-clause> specifies the conditions under which the object data is returned in the result.
  * The <order-by> specifies the name of the attribute (must be indexed) used to order data
+ *
+ * The text is parsed by dsql_parse() (dsql_parse.y) and the resulting
+ * struct dsql_query is translated into this AST.
  */
 int ast_parse(struct ast *ast, char *expr)
 {
-	char *token_str;
-	enum ast_token_e token;
-	int rc, pos;
-	int resample = 0;
-	int group = 0;
+	struct ast_xlate x = { .ast = ast, .text = expr };
+	struct dsql_query *q;
+	struct dsql_error err;
+	int rc;
 
-	ast->pos = pos = 0;
+	ast->pos = 0;
 	ast->error_msg[0] = '\0';
-	ast->result = rc = 0;
-	TAILQ_INIT(&ast->schema_list);
-	TAILQ_INIT(&ast->select_list);
-	TAILQ_INIT(&ast->where_list);
+	ast->result = 0;
 
-	for (token = ast_lex(ast, expr, &pos, &token_str);
-	     ast->result == 0
-		     && token != ASTT_EOF && token != ASTT_ERR;
-	     token = ast_lex(ast, expr, &pos, &token_str))
-	{
-		switch (token) {
-		case ASTT_SELECT:
-			rc = ast_parse_select_clause(ast, expr, &pos);
-			break;
-		case ASTT_FROM:
-			rc = ast_parse_from_clause(ast, expr, &pos);
-			break;
-		case ASTT_ORDER_BY:
-			rc = ast_parse_order_by_clause(ast, expr, &pos);
-			break;
-		case ASTT_WHERE:
-			rc = ast_parse_where_clause(ast, expr, &pos);
-			break;
-		case ASTT_LIMIT:
-			rc = ast_parse_limit_clause(ast, expr, &pos);
-			break;
-		case ASTT_RESAMPLE:
-			resample = 1;
-			if (group) {
-				rc = EINVAL;
-				ast->result = ASTP_SYNTAX;
-				ast->pos = pos;
-				snprintf(ast->error_msg, sizeof(ast->error_msg),
-					 "The 'resample' clause cannot be used "
-					 "with the 'group_by' clause");
-				break;
-			}
-			rc = ast_parse_resample_clause(ast, expr, &pos);
-			break;
-		case ASTT_GROUP_BY:
-			group = 1;
-			if (resample) {
-				rc = EINVAL;
-				ast->result = ASTP_SYNTAX;
-				ast->pos = pos;
-				snprintf(ast->error_msg, sizeof(ast->error_msg),
-					 "The 'resample' clause cannot be used "
-					 "with the 'group_by' clause");
-				break;
-			}
-			rc = ast_parse_group_by_clause(ast, expr, &pos);
-			break;
-		default:
-			rc = EINVAL;
-			ast->result = ASTP_SYNTAX;
-			ast->pos = pos;
-			snprintf(ast->error_msg, sizeof(ast->error_msg),
-				"Expected 'select', 'from', 'where', or "
-				 "'order_by', but found '%s'",
-				token_str);
+	q = dsql_parse(expr, &err);
+	if (!q) {
+		if (errno == ENOMEM) {
+			ast_enomem(ast, 0);
+		} else {
+			ast_error(&x, ASTP_SYNTAX, &err.loc, "%s", err.msg);
 		}
+		return ast->result;
 	}
-	if (!rc) {
-		/* The parse was valid, resolve any SOS attributes */
-		__resolve_sos_entities(ast);
+	rc = ast_xlate_query(&x, q);
+	dsql_query_free(q);
+	if (rc)
+		return ast->result;
+
+	/* The parse was valid, resolve any SOS attributes */
+	rc = __resolve_sos_entities(ast);
+	if (rc && !ast->result) {
+		ast->result = rc;
+		if (!ast->error_msg[0])
+			snprintf(ast->error_msg, sizeof(ast->error_msg),
+				 "No usable index was found for the query");
 	}
 	return ast->result;
 }
@@ -3107,7 +2565,8 @@ sos_type_t ast_expr_type(struct ast_term *expr)
 	case ASTV_BINOP:
 		return ast_expr_type(expr->expr->lhs);
 	case ASTV_CONST:
-		assert(0 == "A constant is not an expression");
+		/* Constants in the select list are doubles */
+		return SOS_TYPE_DOUBLE;
 	}
 	assert(0 == "Invalid expression op");
 }
@@ -3262,18 +2721,11 @@ struct ast *ast_create(sos_t sos, uint64_t query_id)
 		return NULL;
 	ast->sos = sos;
 	ast->query_id = query_id;
-	int rc = regcomp(&ast->dqstring_re, "\"([^\"]*)|(\\.{1})\"", REG_EXTENDED);
-	assert(0 == rc);
-	rc = regcomp(&ast->sqstring_re, "\'([^\']*)|(\\.{1})\'", REG_EXTENDED);
-	assert(0 == rc);
-	rc =  regcomp(&ast->float_re, "[+-]?(([0-9]+)?(\\.[0-9]*))([eE][0-9]+)?", REG_EXTENDED);
-	assert(0 == rc);
-	rc =  regcomp(&ast->int_re, "[+-]?[0-9]+", REG_EXTENDED);
-	assert(0 == rc);
 	TAILQ_INIT(&ast->schema_list);
 	TAILQ_INIT(&ast->select_list);
 	TAILQ_INIT(&ast->where_list);
 	TAILQ_INIT(&ast->index_list);
+	TAILQ_INIT(&ast->group_list);
 	LIST_INIT(&ast->binop_list);
 	ods_rbt_init(&ast->attr_tree, attr_cmp, NULL);
 	return ast;
@@ -3314,11 +2766,6 @@ static void ast_term_destroy(struct ast *ast, struct ast_term *term)
 
 void ast_destroy(struct ast *ast)
 {
-	regfree(&ast->dqstring_re);
-	regfree(&ast->sqstring_re);
-	regfree(&ast->float_re);
-	regfree(&ast->int_re);
-
 	while (!ods_rbt_empty(&ast->attr_tree)) {
 		struct ods_rbn *rbn = ods_rbt_min(&ast->attr_tree);
 		ods_rbt_del(&ast->attr_tree, rbn);
@@ -3348,6 +2795,7 @@ void ast_destroy(struct ast *ast)
 		struct ast_attr_entry_s *ae = TAILQ_FIRST(&ast->select_list);
 		TAILQ_REMOVE(&ast->select_list, ae, link);
 		free((void *)ae->name);
+		free((void *)ae->res_name);
 		free(ae);
 	}
 	while (!TAILQ_EMPTY(&ast->where_list)) {

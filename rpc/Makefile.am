@@ -63,10 +63,11 @@ AM_YFLAGS = -d
 #
 DSQL_GENERATED = dsql_parse.c dsql_parse.h dsql_lex.c dsql_lex.h
 BUILT_SOURCES += $(DSQL_GENERATED)
-CLEANFILES = $(DSQL_GENERATED) dsql_parse_test.out
+CLEANFILES = $(DSQL_GENERATED) dsql_parse_test.out ast_query_test.out
 EXTRA_DIST += dsql_parse.y dsql_lex.l \
 	dsql_parse_test.sh dsql_parse_test.in dsql_parse_test.exp \
-	dsql_xdr_test.sh
+	dsql_xdr_test.sh \
+	ast_query_test.sh ast_query_test.in ast_query_test.exp
 
 # The grammar has '%expect 0', so any conflict fails the build
 dsql_parse.h: dsql_parse.c
@@ -81,12 +82,15 @@ noinst_LTLIBRARIES = libdsql.la
 libdsql_la_SOURCES = dsql_ast.c dsql_ast.h
 nodist_libdsql_la_SOURCES = $(DSQL_GENERATED)
 
-check_PROGRAMS = dsql_parse_test dsql_xdr_test
+check_PROGRAMS = dsql_parse_test dsql_xdr_test ast_query_test
 dsql_parse_test_SOURCES = dsql_parse_test.c
 dsql_parse_test_LDADD = libdsql.la
 dsql_xdr_test_SOURCES = dsql_xdr_test.c dsql_xdr.c dsql_xdr.h sosapi_xdr.c
 dsql_xdr_test_LDADD = libdsql.la $(TIRPC_LIBS) -lpthread
-TESTS = dsql_parse_test.sh dsql_xdr_test.sh
+ast_query_test_SOURCES = ast_query_test.c ast.c ast.h
+ast_query_test_LDADD = libdsql.la ../sos/src/libsos.la ../ods/src/libods.la \
+	-ldl -lpthread -luuid -lm
+TESTS = dsql_parse_test.sh dsql_xdr_test.sh ast_query_test.sh
 
 dist_man8_MANS= dsosd.man dsosd_directory.man dsosql.man
 
