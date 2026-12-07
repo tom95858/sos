@@ -13,6 +13,7 @@
 #include <regex.h>
 #include <getopt.h>
 #include <ctype.h>
+#include <assert.h>
 #include "config.h"
 
 #if defined(HAVE_READLINE_READLINE_H)

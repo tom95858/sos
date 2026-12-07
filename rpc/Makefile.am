@@ -57,5 +57,33 @@ bin_PROGRAMS += dsosql
 
 AM_YFLAGS = -d
 
+#
+# DSOS/QL parser: Bison grammar (dsql_parse.y), Flex scanner
+# (dsql_lex.l) and the AST they produce (dsql_ast.[ch]).
+#
+DSQL_GENERATED = dsql_parse.c dsql_parse.h dsql_lex.c dsql_lex.h
+BUILT_SOURCES += $(DSQL_GENERATED)
+CLEANFILES = $(DSQL_GENERATED) dsql_parse_test.out
+EXTRA_DIST += dsql_parse.y dsql_lex.l \
+	dsql_parse_test.sh dsql_parse_test.in dsql_parse_test.exp
+
+# The grammar has '%expect 0', so any conflict fails the build
+dsql_parse.h: dsql_parse.c
+dsql_parse.c: $(srcdir)/dsql_parse.y
+	$(AM_V_GEN)$(BISON) -Wall --defines=dsql_parse.h -o dsql_parse.c $(srcdir)/dsql_parse.y
+
+dsql_lex.h: dsql_lex.c
+dsql_lex.c: $(srcdir)/dsql_lex.l dsql_parse.h
+	$(AM_V_GEN)$(LEX) --header-file=dsql_lex.h -o dsql_lex.c $(srcdir)/dsql_lex.l
+
+noinst_LTLIBRARIES = libdsql.la
+libdsql_la_SOURCES = dsql_ast.c dsql_ast.h
+nodist_libdsql_la_SOURCES = $(DSQL_GENERATED)
+
+check_PROGRAMS = dsql_parse_test
+dsql_parse_test_SOURCES = dsql_parse_test.c
+dsql_parse_test_LDADD = libdsql.la
+TESTS = dsql_parse_test.sh
+
 dist_man8_MANS= dsosd.man dsosd_directory.man dsosql.man
 

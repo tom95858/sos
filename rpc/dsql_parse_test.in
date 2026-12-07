@@ -1,0 +1,39 @@
+# DSOS/QL parser test cases, one query per line.
+# Expected output is in dsql_parse_test.exp. Regenerate with:
+#   ./dsql_parse_test < dsql_parse_test.in > dsql_parse_test.exp
+select * from meminfo
+SELECT * FROM meminfo;
+select timestamp from dsos_ast_test order_by timestamp
+select char_array from dsos_ast_test where char_array == 1
+select {key_name} a from dsos_ast_test where {key_name} a == 'x'
+select timestamp, component_id, MemFree from meminfo where component_id == 10 and MemFree > 1000 order_by time_comp limit 5
+select avg(MemFree) as "avg_free", max(MemFree) from meminfo group_by component_id
+select (MemTotal - MemFree) / 1024 as used_kb from meminfo resample 60
+select a from s where a > -5 and b <= -2.5e3 or not (c != "x")
+select a from s where not a == 1 and b = 2 or c <> 3
+select a + b * c - d / e, -(a), +a from s
+select a from "my-schema", s2 where x >= 0x10
+select N"cpu(0)" from s where N'mem-free' < 1.
+select a from s limit 10 where a > 1 order by a
+select a from s group by x, y limit 3
+select f() , g(a, b + 1) from s
+select a from s where a > 1 where b > 2
+select a from s group_by x resample 10
+select a from s resample 10 group_by x
+select a from s limit 0
+select a from s resample 0
+select a from s where a + 1
+select a from s where a > 1 > 2
+select a > 1 from s
+select a from s where (a > 1) + 2
+select a from s where a and b > 1
+select from s
+select a
+select a from s where a == 'unterminated
+select a from s where a == 1 {oops
+select a from s where a @ 1
+select a from s limit 99999999999999999999
+select a,
+select a from s where
+select a from s;;
+select a from s where a == 1 and b > 2 or c < 3 and not d == 4

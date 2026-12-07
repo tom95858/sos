@@ -1,0 +1,72 @@
+select * from meminfo
+(query (select *) (from meminfo))
+SELECT * FROM meminfo;
+(query (select *) (from meminfo))
+select timestamp from dsos_ast_test order_by timestamp
+(query (select timestamp) (from dsos_ast_test) (order_by timestamp))
+select char_array from dsos_ast_test where char_array == 1
+(query (select char_array) (from dsos_ast_test) (where (== char_array 1)))
+select {key_name} a from dsos_ast_test where {key_name} a == 'x'
+(query (select a) (from dsos_ast_test) (where (== a 'x')))
+select timestamp, component_id, MemFree from meminfo where component_id == 10 and MemFree > 1000 order_by time_comp limit 5
+(query (select timestamp component_id MemFree) (from meminfo) (where (and (== component_id 10) (> MemFree 1000))) (order_by time_comp) (limit 5))
+select avg(MemFree) as "avg_free", max(MemFree) from meminfo group_by component_id
+(query (select (as (call avg MemFree) 'avg_free') (call max MemFree)) (from meminfo) (group_by component_id))
+select (MemTotal - MemFree) / 1024 as used_kb from meminfo resample 60
+(query (select (as (/ (- MemTotal MemFree) 1024) 'used_kb')) (from meminfo) (resample 60))
+select a from s where a > -5 and b <= -2.5e3 or not (c != "x")
+(query (select a) (from s) (where (or (and (> a -5) (<= b -2500)) (not (!= c 'x')))))
+select a from s where not a == 1 and b = 2 or c <> 3
+(query (select a) (from s) (where (or (and (not (== a 1)) (== b 2)) (!= c 3))))
+select a + b * c - d / e, -(a), +a from s
+(query (select (- (+ a (* b c)) (/ d e)) (neg a) a) (from s))
+select a from "my-schema", s2 where x >= 0x10
+(query (select a) (from my-schema s2) (where (>= x 16)))
+select N"cpu(0)" from s where N'mem-free' < 1.
+(query (select cpu(0)) (from s) (where (< mem-free 1)))
+select a from s limit 10 where a > 1 order by a
+(query (select a) (from s) (where (> a 1)) (order_by a) (limit 10))
+select a from s group by x, y limit 3
+(query (select a) (from s) (group_by x y) (limit 3))
+select f() , g(a, b + 1) from s
+(query (select (call f) (call g a (+ b 1))) (from s))
+select a from s where a > 1 where b > 2
+error 1:29: the 'where' clause may only appear once
+select a from s group_by x resample 10
+error 1:28: the 'resample' clause cannot be used with the 'group_by' clause
+select a from s resample 10 group_by x
+error 1:29: the 'resample' clause cannot be used with the 'group_by' clause
+select a from s limit 0
+error 1:23: the limit result count must be > 0
+select a from s resample 0
+error 1:26: the resample bin width must be > 0
+select a from s where a + 1
+error 1:23: the where clause must be a comparison or boolean expression
+select a from s where a > 1 > 2
+error 1:29: syntax error, unexpected >, expecting '+' or '-' or '*' or '/'
+select a > 1 from s
+error 1:8: a comparison or boolean expression is not allowed in the select list
+select a from s where (a > 1) + 2
+error 1:24: the operands of '+' must be values, not comparison or boolean expressions
+select a from s where a and b > 1
+error 1:23: the operands of 'and' must be comparison or boolean expressions
+select from s
+error 1:8: syntax error, unexpected from
+select a
+error 1:9: syntax error, unexpected end of query, expecting from or ','
+select a from s where a == 'unterminated
+error 1:28: unterminated quoted string
+select a from s where a == 1 {oops
+error 1:30: unterminated '{' decoration
+select a from s where a @ 1
+error 1:25: unexpected character '@'
+select a from s limit 99999999999999999999
+error 1:23: integer constant '99999999999999999999' is out of range
+select a,
+error 1:10: syntax error, unexpected end of query
+select a from s where
+error 1:22: syntax error, unexpected end of query
+select a from s;;
+error 1:17: syntax error, unexpected ';', expecting end of query
+select a from s where a == 1 and b > 2 or c < 3 and not d == 4
+(query (select a) (from s) (where (or (and (== a 1) (> b 2)) (and (< c 3) (not (== d 4))))))

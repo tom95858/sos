@@ -21,7 +21,7 @@ AC_SUBST([ODS_COMMIT_ID],["$COMMIT_ID"])
 dnl Checks for programs
 AC_PROG_CC
 AC_ARG_VAR([BISON], [bison command])
-AC_CHECK_PROG([BISON], [bison -y], [bison -y], [no])
+AC_CHECK_PROG([BISON], [bison], [bison], [no])
 AS_IF([test "x$BISON" = "xno"], [AC_MSG_ERROR([You need to install bison to build DSOS])])
 AC_PROG_LEX
 AS_IF([test "x$LEX" != "xflex"], [AC_MSG_ERROR([You need to install flex to build SOS])])
