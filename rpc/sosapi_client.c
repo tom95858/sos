@@ -12,6 +12,8 @@
 #include "sosapi.h"
 #include "sosapi_common.h"
 #include "dsos.h"
+#include "dsql_ast.h"
+#include "dsql_xdr.h"
 
 static const char *__rpc_err_str[] = {
 	[RPC_SUCCESS] = "RPC_SUCCESS",
@@ -88,6 +90,7 @@ typedef struct dsos_client_request_s {
 		REQ_OBJ_DELETE,
 		REQ_QUERY_CREATE,
 		REQ_QUERY_SELECT,
+		REQ_QUERY_SELECT2,
 		REQ_QUERY_NEXT,
 		REQ_QUERY_DESTROY,
 		REQ_ITER_OBJ
@@ -215,6 +218,7 @@ typedef struct dsos_client_request_s {
 		struct query_select_rqst_s {
 			dsos_query_t query;
 			dsos_query sql_str;
+			dsos_ql_query *ql;	/* REQ_QUERY_SELECT2 only */
 			dsos_query_select_res res;
 		} query_select;
 
@@ -558,6 +562,13 @@ static void format_request_va(dsos_client_request_t request, va_list ap)
 		memset(&request->query_select.res, 0, sizeof(request->query_select.res));
 		request->query_select.query = va_arg(ap, dsos_query_t);
 		request->query_select.sql_str = va_arg(ap, char *);
+		request->query_select.ql = NULL;
+		break;
+	case REQ_QUERY_SELECT2:
+		memset(&request->query_select.res, 0, sizeof(request->query_select.res));
+		request->query_select.query = va_arg(ap, dsos_query_t);
+		request->query_select.sql_str = va_arg(ap, char *);
+		request->query_select.ql = va_arg(ap, dsos_ql_query *);
 		break;
 	case REQ_QUERY_NEXT:
 		memset(&request->query_next.res, 0, sizeof(request->query_next.res));
@@ -626,6 +637,7 @@ static int request_conn(dsos_client_request_t request)
 		conn = request->query_create.query->conn;
 		break;
 	case REQ_QUERY_SELECT:
+	case REQ_QUERY_SELECT2:
 		conn = request->query_select.query->conn;
 		break;
 	case REQ_QUERY_NEXT:
@@ -1376,6 +1388,35 @@ static int send_request(struct dsos_conn_s *conn, dsos_client_request_t rqst)
 			goto op_err;
 		}
 		break;
+	case REQ_QUERY_SELECT2:
+		memset(&rqst->query_select.res, 0, sizeof(rqst->query_select.res));
+		if (conn->vers >= SOSVERS2) {
+			pthread_mutex_lock(conn->lock);
+			rqst->rpc_err =
+				query_select2_2(rqst->query_select.query->cont->handles[client->client_id],
+						rqst->query_select.query->handles[client->client_id],
+						*rqst->query_select.ql,
+						&rqst->query_select.res,
+						conn->clnt);
+			pthread_mutex_unlock(conn->lock);
+			op_name = "query_select2_2";
+			/*
+			 * A server without QUERY_SELECT2 is sent the
+			 * text, which it parses itself
+			 */
+			if (rqst->rpc_err != RPC_PROCUNAVAIL) {
+				if (rqst->rpc_err != RPC_SUCCESS)
+					goto rpc_err;
+				if (rqst->query_select.res.error) {
+					g_last_err = rqst->query_select.res.error;
+					err_msg = rqst->query_select.res.dsos_query_select_res_u.error_msg;
+					goto op_err;
+				}
+				break;
+			}
+			memset(&rqst->query_select.res, 0, sizeof(rqst->query_select.res));
+		}
+		/* fall through */
 	case REQ_QUERY_SELECT:
 		memset(&rqst->query_select.res, 0, sizeof(rqst->query_select.res));
 		pthread_mutex_lock(conn->lock);
@@ -3733,6 +3774,47 @@ int dsos_query_select(dsos_query_t query, const char *clause)
 	}
 	else
 		snprintf(g_last_errmsg, sizeof(g_last_errmsg), query->err_msg);
+	return res.any_err;
+}
+
+int dsos_query_select2(dsos_query_t query, const char *clause)
+{
+	struct dsql_query *pq;
+	struct dsql_error err;
+	dsos_ql_query xq;
+	dsos_res_t res;
+	int rc;
+
+	pq = dsql_parse(clause, &err);
+	if (!pq) {
+		if (errno == ENOMEM)
+			return DSOS_ERR_MEMORY;
+		snprintf(query->err_msg, sizeof(query->err_msg),
+			 "%.200s at line %d, column %d", err.msg,
+			 err.loc.first_line, err.loc.first_column);
+		snprintf(g_last_errmsg, sizeof(g_last_errmsg), "%s",
+			 query->err_msg);
+		return DSOS_ERR_QUERY_BAD_SELECT;
+	}
+	rc = dsql_query_encode(pq, &xq);
+	dsql_query_free(pq);
+	if (rc)
+		return DSOS_ERR_MEMORY;
+
+	/* A prefetched batch from the previous select must not leak in */
+	merge_reset(&query->merge);
+	rc = submit_wait(query->cont->sess, -1, query_select_complete_fn, &res,
+			 REQ_QUERY_SELECT2, query, clause, &xq);
+	dsql_query_xdr_free(&xq);
+	if (rc)
+		return rc;
+	if (res.any_err == 0) {
+		query->state = DSOS_QUERY_SELECT;
+		merge_set_key(&query->merge, query->schema, query->key_attr, 1);
+	} else {
+		snprintf(g_last_errmsg, sizeof(g_last_errmsg), "%s",
+			 query->err_msg);
+	}
 	return res.any_err;
 }
 

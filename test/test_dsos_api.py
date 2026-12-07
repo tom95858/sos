@@ -36,6 +36,16 @@ def test_query(dsos_prog, api_cont, knobs):
     dsos_prog("dsos_test_query", api_cont, TOTAL, 5, env=knobs)
 
 
+def test_select2_empty(dsos_prog):
+    """QUERY_SELECT2 agrees with QUERY_SELECT, on a container with no data."""
+    dsos_prog("dsos_test_select2", "select2_empty")
+
+
+def test_select2(dsos_prog, api_cont):
+    """QUERY_SELECT2 agrees with QUERY_SELECT, on the ingested data."""
+    dsos_prog("dsos_test_select2", api_cont)
+
+
 def test_iter(dsos_prog, api_cont):
     dsos_prog("dsos_test_iter", api_cont, TOTAL)
 

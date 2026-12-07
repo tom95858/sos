@@ -20,6 +20,8 @@
 #include "sosapi.h"          /* Created by rpcgen */
 #include "sosapi_common.h"
 #include "ast.h"
+#include "dsql_ast.h"
+#include "dsql_xdr.h"
 #include "dsosd.h"
 
 /*
@@ -2123,12 +2125,14 @@ static void query_ra_discard(struct dsos_query *query)
 	query->ra_state = DSOSQ_RA_NONE;
 }
 
-bool_t query_select_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
-			  dsos_query query_str, dsos_query_select_res *res,
-			  struct svc_req *rqst)
+/*
+ * Plan the query 'query_str', or the already parsed 'pq', for the
+ * query 'query_id' and return its result schema in 'res'.
+ */
+static void __query_select(dsos_container_id cont_id, dsos_query_id query_id,
+			   char *query_str, const struct dsql_query *pq,
+			   dsos_query_select_res *res)
 {
-	if (!authenticate_request(rqst, __func__))
-		return FALSE;
 	struct dsos_session *client;
 	struct dsos_query *query;
 	int rc;
@@ -2161,7 +2165,10 @@ bool_t query_select_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
 		goto out_2;
 	}
 
-	rc = ast_parse(query->ast, query_str);
+	if (pq)
+		rc = ast_parse_query(query->ast, pq);
+	else
+		rc = ast_parse(query->ast, query_str);
 	res->error = rc;
 	if (rc) {
 		res->dsos_query_select_res_u.error_msg = strdup(query->ast->error_msg);
@@ -2184,6 +2191,50 @@ out_2:
 out_1:
 	put_client(client);
 out_0:
+	return;
+}
+
+bool_t query_select_1_svc(dsos_container_id cont_id, dsos_query_id query_id,
+			  dsos_query query_str, dsos_query_select_res *res,
+			  struct svc_req *rqst)
+{
+	if (!authenticate_request(rqst, __func__))
+		return FALSE;
+	__query_select(cont_id, query_id, query_str, NULL, res);
+	return TRUE;
+}
+
+/*
+ * SOSVERS2: the client sends the query it parsed with dsql_parse().
+ * The tree is untrusted, dsql_query_decode() validates it.
+ */
+bool_t query_select2_2_svc(dsos_container_id cont_id, dsos_query_id query_id,
+			   dsos_ql_query xq, dsos_query_select_res *res,
+			   struct svc_req *rqst)
+{
+	struct dsql_query *pq;
+	struct dsql_error err;
+	char err_msg[300];
+
+	if (!authenticate_request(rqst, __func__))
+		return FALSE;
+	pq = dsql_query_decode(&xq, &err);
+	if (!pq) {
+		memset(res, 0, sizeof(*res));
+		if (errno == ENOMEM) {
+			res->error = DSOS_ERR_MEMORY;
+			snprintf(err_msg, sizeof(err_msg),
+				 "Error allocating the query");
+		} else {
+			res->error = DSOS_ERR_QUERY_BAD_SELECT;
+			snprintf(err_msg, sizeof(err_msg),
+				 "Invalid query: %s", err.msg);
+		}
+		res->dsos_query_select_res_u.error_msg = strdup(err_msg);
+		return TRUE;
+	}
+	__query_select(cont_id, query_id, NULL, pq, res);
+	dsql_query_free(pq);
 	return TRUE;
 }
 

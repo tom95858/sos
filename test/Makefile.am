@@ -7,7 +7,8 @@
 #   make check DSOS_MATRIX="3:2"            # one configuration
 #   make check PYTEST_ARGS="-k query -x"    # extra pytest arguments
 
-check_PROGRAMS = dsos_test_ingest dsos_test_query dsos_test_iter
+check_PROGRAMS = dsos_test_ingest dsos_test_query dsos_test_iter \
+	dsos_test_select2
 
 AM_CFLAGS = -I$(top_srcdir)/rpc -I$(top_srcdir)/sos/include \
 	-I$(top_srcdir)/ods/include $(TIRPC_CFLAGS)
@@ -16,6 +17,7 @@ LDADD = ../rpc/libdsos.la ../sos/src/libsos.la $(TIRPC_LIBS)
 dsos_test_ingest_SOURCES = c/dsos_test_ingest.c c/dtest.h
 dsos_test_query_SOURCES = c/dsos_test_query.c c/dtest.h
 dsos_test_iter_SOURCES = c/dsos_test_iter.c c/dtest.h
+dsos_test_select2_SOURCES = c/dsos_test_select2.c c/dtest.h
 
 EXTRA_DIST = conftest.py pytest.ini test_dsos_api.py
 

@@ -1585,6 +1585,10 @@ static int loc_offset(const char *text, int line, int column)
 {
 	int off = 0;
 
+	if (!text)
+		/* A query received in its parsed form has no text */
+		return column > 1 ? column - 1 : 0;
+
 	while (line > 1 && text[off] != '\0') {
 		if (text[off] == '\n')
 			line--;
@@ -2238,6 +2242,25 @@ static int ast_xlate_query(struct ast_xlate *x, const struct dsql_query *q)
 	return 0;
 }
 
+static int __ast_parse_query(struct ast_xlate *x, const struct dsql_query *q)
+{
+	struct ast *ast = x->ast;
+	int rc;
+
+	if (ast_xlate_query(x, q))
+		return ast->result;
+
+	/* The parse was valid, resolve any SOS attributes */
+	rc = __resolve_sos_entities(ast);
+	if (rc && !ast->result) {
+		ast->result = rc;
+		if (!ast->error_msg[0])
+			snprintf(ast->error_msg, sizeof(ast->error_msg),
+				 "No usable index was found for the query");
+	}
+	return ast->result;
+}
+
 /*
  * select <select-clause> from <from-clause> where <where-clause> order_by <order-by-clause>
  *
@@ -2269,20 +2292,24 @@ int ast_parse(struct ast *ast, char *expr)
 		}
 		return ast->result;
 	}
-	rc = ast_xlate_query(&x, q);
+	rc = __ast_parse_query(&x, q);
 	dsql_query_free(q);
-	if (rc)
-		return ast->result;
+	return rc;
+}
 
-	/* The parse was valid, resolve any SOS attributes */
-	rc = __resolve_sos_entities(ast);
-	if (rc && !ast->result) {
-		ast->result = rc;
-		if (!ast->error_msg[0])
-			snprintf(ast->error_msg, sizeof(ast->error_msg),
-				 "No usable index was found for the query");
-	}
-	return ast->result;
+/*
+ * Translate a query already parsed by dsql_parse(), e.g. one received
+ * over RPC and rebuilt with dsql_query_decode(), and resolve it
+ * against the container. The query is not modified or freed.
+ */
+int ast_parse_query(struct ast *ast, const struct dsql_query *q)
+{
+	struct ast_xlate x = { .ast = ast, .text = NULL };
+
+	ast->pos = 0;
+	ast->error_msg[0] = '\0';
+	ast->result = 0;
+	return __ast_parse_query(&x, q);
 }
 
 /*

@@ -201,6 +201,8 @@ enum ast_eval_e {
 extern struct ast *ast_create(sos_t sos, uint64_t query_id);
 extern void ast_destroy(struct ast *);
 extern int ast_parse(struct ast *ast, char *expr);
+struct dsql_query;
+extern int ast_parse_query(struct ast *ast, const struct dsql_query *query);
 extern enum ast_eval_e ast_eval(struct ast *ast, sos_obj_t obj);
 extern enum ast_eval_e ast_eval_limits(struct ast *ast, sos_obj_t obj);
 extern struct ast_term *ast_find_term(struct ast_term *term, const char *name);

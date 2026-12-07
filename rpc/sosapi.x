@@ -433,5 +433,12 @@ program SOSDB {
 	/* max_count: objects per batch, 0 for the server default */
 	dsos_query_next2_res QUERY_NEXT2(dsos_container_id, dsos_query_id, unsigned int max_count) = 602;
 	dsos_obj_create2_res OBJ_CREATE2(dsos_container_id, dsos_obj_vec) = 500;
+	/*
+	 * The query parsed by the client (dsql_parse()) rather than its
+	 * text. It has a number of its own because version 1's
+	 * QUERY_SELECT (601) is also sent on version 2 connections. A
+	 * server without it answers PROC_UNAVAIL.
+	 */
+	dsos_query_select_res QUERY_SELECT2(dsos_container_id, dsos_query_id, dsos_ql_query) = 604;
     } = 2;
 } = 40009862;

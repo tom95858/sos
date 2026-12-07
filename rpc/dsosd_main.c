@@ -54,6 +54,7 @@ static void sosdb_2_dispatch(struct svc_req *rqstp, SVCXPRT *transp)
 	switch (rqstp->rq_proc) {
 	case QUERY_NEXT2:
 	case OBJ_CREATE2:
+	case QUERY_SELECT2:
 		sosdb_2(rqstp, transp);
 		break;
 	default:
