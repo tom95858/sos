@@ -125,6 +125,14 @@ extern int dsos_attr_value_max(dsos_container_t cont, sos_attr_t attr);
 extern dsos_query_t dsos_query_create(dsos_container_t cont);
 extern void dsos_query_destroy(dsos_query_t query);
 extern int dsos_query_select(dsos_query_t query, const char *clause);
+/*
+ * Like dsos_query_select(), but the clause is parsed here with
+ * dsql_parse() and the servers are sent the parsed query
+ * (QUERY_SELECT2). A server that does not support it is sent the
+ * text. A syntax error is returned as DSOS_ERR_QUERY_BAD_SELECT
+ * without contacting the servers; dsos_last_errmsg() describes it.
+ */
+extern int dsos_query_select2(dsos_query_t query, const char *clause);
 extern sos_obj_t dsos_query_next(dsos_query_t query);
 extern sos_schema_t dsos_query_schema(dsos_query_t query);
 extern sos_attr_t dsos_query_index_attr(dsos_query_t query);

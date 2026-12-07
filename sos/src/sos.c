@@ -1480,7 +1480,6 @@ sos_obj_t __sos_init_obj_no_lock(sos_t sos, sos_schema_t schema, sos_part_t part
 		assert(sos);
 	} else {
 		sos_obj->part = NULL;
-		assert(!sos);
 	}
 	sos_obj->obj = ods_obj;
 	sos_obj->obj_ref = obj_ref;

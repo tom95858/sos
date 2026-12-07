@@ -1,6 +1,5 @@
 #ifndef _AST_H_
 #define _AST_H_
-#include <regex.h>
 #include <sos/sos.h>
 #include <ods/ods_rbt.h>
 #include <inttypes.h>
@@ -98,6 +97,7 @@ struct ast_operator_s {
 typedef struct ast_schema_entry_s *ast_schema_entry_t;
 struct ast_attr_entry_s {
 	const char *name;
+	const char *res_name;	/* name in the result, from 'as', or NULL */
 	sos_attr_t src_attr;    /* attribute in source object */
 	sos_attr_t res_attr;    /* attribute in query result object */
 	sos_attr_t join_attr;   /* Best join-attr this attribute appears */
@@ -140,11 +140,6 @@ enum ast_succ_e {
 
 #define AST_MAX_JOIN_KEYS 16
 struct ast {
-	regex_t dqstring_re;
-	regex_t sqstring_re;
-	regex_t float_re;
-	regex_t int_re;
-
 	/* The SOS container */
 	sos_t sos;
 	sos_iter_t sos_iter;
@@ -206,6 +201,8 @@ enum ast_eval_e {
 extern struct ast *ast_create(sos_t sos, uint64_t query_id);
 extern void ast_destroy(struct ast *);
 extern int ast_parse(struct ast *ast, char *expr);
+struct dsql_query;
+extern int ast_parse_query(struct ast *ast, const struct dsql_query *query);
 extern enum ast_eval_e ast_eval(struct ast *ast, sos_obj_t obj);
 extern enum ast_eval_e ast_eval_limits(struct ast *ast, sos_obj_t obj);
 extern struct ast_term *ast_find_term(struct ast_term *term, const char *name);

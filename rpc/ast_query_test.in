@@ -1,0 +1,61 @@
+select * from s
+select ts, comp, i32 from s
+select ts, i32 from s where i32 > 20
+select i32 from s where i32 >= 25 and i32 < 28
+select i32, name from s where name == "n005"
+select i32, name from s where name == 'n010'
+select ts from s where ts > 1050
+select ts from s where ts >= "1055.000000"
+select dbl from s where dbl > 25.5
+select dbl from s where dbl > 25
+select f from s where f > 14.0
+select comp, ts from s where comp == 2 and ts > 1040
+select comp, ts from s where comp == 2 and ts > 1040 and ts < 1050
+select i32 from s where i32 < -27
+select i32 from s where i32 == 0 or i32 == 1
+select i32 from s where (i32 > 25) and (i32 < 28)
+select i32 from s where (i32 > 25 and i32 < 28)
+select i32 from s order_by i32 limit 3
+select i32 from s where i32 > 0 limit 2
+select ts from s order_by ts limit 3
+select i32, u64 from s order_by dbl limit 2
+select (i32 + 1) from s where i32 > 27
+select (i32 * 2) from s where i32 > 27
+select (dbl / 2) from s where dbl > 28
+select (dbl - i32) from s where i32 > 27
+select (i32 + 1) as "next" from s where i32 > 27
+select i32 as "renamed" from s where i32 > 27
+select avg(dbl), max(i32), min(i32) from s resample 10
+select ts, avg(dbl) from s resample 20
+select comp, sum(u64) from s group_by comp
+select comp, max(dbl), min(dbl) from s group_by comp
+select comp, first(i32), last(i32) from s where i32 > 0 group_by comp
+select a from noidx
+select bogus from s
+select ts from nosuch
+select ts from s where bogus > 1
+select ts from s order_by u64
+select ts from s where i32 > "abc"
+select ts from s where 'i32' > 5
+select ts from s resample 10 group_by comp
+select ts from s limit 0
+select ts from s where
+select ts s
+select comp_ts from s
+select ts from s where comp_ts > 1
+select 5 < i32 from s
+select i32 from s where 25 < i32
+select i32 from s where not i32 > -28
+select i32 from s where i32 > 27 or i32 < -29
+select i32 from s where i32 > 27 and not i32 == 28
+select (i32 + 1) * 2 from s where i32 > 27
+select -i32 from s where i32 > 27
+select foo(i32) from s
+select avg(i32 + 1) from s resample 10
+select ts from s where i32 + 1 > 5
+select i32 from s where i32 = 0
+select i32 from s where i32 <> 0 and i32 > 27
+SELECT I32 FROM s WHERE i32 > 28
+select {fmt} i32 from s where {x} i32 > 28
+select N"i32" from s where N'i32' > 28
+select i32 from "s" where i32 > 28;
