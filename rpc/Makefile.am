@@ -32,9 +32,9 @@ AM_CFLAGS = -Wno-unused-variable \
 
 libdsos_la_SOURCES = sosapi_client.c sosapi_server.c sosapi_common.c \
 	../ods/src/ods_rbt.c sosapi_svc.c sosapi_xdr.c sosapi_clnt.c \
-	ast.c ast.h
+	ast.c ast.h dsql_xdr.c dsql_xdr.h
 
-libdsos_la_LIBADD = ../ods/src/libods.la ../sos/src/libsos.la \
+libdsos_la_LIBADD = libdsql.la ../ods/src/libods.la ../sos/src/libsos.la \
 	$(TIRPC_LIBS) \
 	-ldl -lpthread -luuid -lm
 libdsos_la_CFLAGS = $(AM_CFLAGS)
@@ -65,7 +65,8 @@ DSQL_GENERATED = dsql_parse.c dsql_parse.h dsql_lex.c dsql_lex.h
 BUILT_SOURCES += $(DSQL_GENERATED)
 CLEANFILES = $(DSQL_GENERATED) dsql_parse_test.out
 EXTRA_DIST += dsql_parse.y dsql_lex.l \
-	dsql_parse_test.sh dsql_parse_test.in dsql_parse_test.exp
+	dsql_parse_test.sh dsql_parse_test.in dsql_parse_test.exp \
+	dsql_xdr_test.sh
 
 # The grammar has '%expect 0', so any conflict fails the build
 dsql_parse.h: dsql_parse.c
@@ -80,10 +81,12 @@ noinst_LTLIBRARIES = libdsql.la
 libdsql_la_SOURCES = dsql_ast.c dsql_ast.h
 nodist_libdsql_la_SOURCES = $(DSQL_GENERATED)
 
-check_PROGRAMS = dsql_parse_test
+check_PROGRAMS = dsql_parse_test dsql_xdr_test
 dsql_parse_test_SOURCES = dsql_parse_test.c
 dsql_parse_test_LDADD = libdsql.la
-TESTS = dsql_parse_test.sh
+dsql_xdr_test_SOURCES = dsql_xdr_test.c dsql_xdr.c dsql_xdr.h sosapi_xdr.c
+dsql_xdr_test_LDADD = libdsql.la $(TIRPC_LIBS) -lpthread
+TESTS = dsql_parse_test.sh dsql_xdr_test.sh
 
 dist_man8_MANS= dsosd.man dsosd_directory.man dsosql.man
 

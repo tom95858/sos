@@ -251,6 +251,113 @@ struct dsos_obj_create2_res {
     string error_msg<>;
 };
 
+/*
+ * DSOS/QL query AST
+ *
+ * The wire form of the 'struct dsql_query' built by the DSOS/QL
+ * parser (dsql_parse.y, dsql_ast.h). dsql_xdr.c converts between the
+ * two. The node kinds and operator codes have the same values as
+ * enum dsql_node_kind and enum dsql_op in dsql_ast.h.
+ */
+enum dsos_ql_node_kind {
+    DSOS_QL_N_INT = 0,
+    DSOS_QL_N_FLOAT = 1,
+    DSOS_QL_N_STRING = 2,
+    DSOS_QL_N_NAME = 3,
+    DSOS_QL_N_STAR = 4,
+    DSOS_QL_N_CALL = 5,
+    DSOS_QL_N_UNOP = 6,
+    DSOS_QL_N_BINOP = 7
+};
+
+enum dsos_ql_op {
+    DSOS_QL_OP_ADD = 0,
+    DSOS_QL_OP_SUB = 1,
+    DSOS_QL_OP_MUL = 2,
+    DSOS_QL_OP_DIV = 3,
+    DSOS_QL_OP_NEG = 4,
+    DSOS_QL_OP_LT = 5,
+    DSOS_QL_OP_LE = 6,
+    DSOS_QL_OP_EQ = 7,
+    DSOS_QL_OP_GE = 8,
+    DSOS_QL_OP_GT = 9,
+    DSOS_QL_OP_NE = 10,
+    DSOS_QL_OP_AND = 11,
+    DSOS_QL_OP_OR = 12,
+    DSOS_QL_OP_NOT = 13
+};
+
+typedef string dsos_ql_str<>;
+
+struct dsos_ql_loc {
+    int first_line;
+    int first_column;
+    int last_line;
+    int last_column;
+};
+
+struct dsos_ql_call {
+    dsos_ql_str name;
+    struct dsos_ql_node *args;      /* list linked by 'next' */
+};
+
+struct dsos_ql_unop {
+    dsos_ql_op op;
+    struct dsos_ql_node *operand;
+};
+
+struct dsos_ql_binop {
+    dsos_ql_op op;
+    struct dsos_ql_node *lhs;
+    struct dsos_ql_node *rhs;
+};
+
+union dsos_ql_value switch (dsos_ql_node_kind kind) {
+    case DSOS_QL_N_INT:
+	hyper ival;
+    case DSOS_QL_N_FLOAT:
+	double fval;
+    case DSOS_QL_N_STRING:
+    case DSOS_QL_N_NAME:
+	dsos_ql_str str;
+    case DSOS_QL_N_STAR:
+	void;
+    case DSOS_QL_N_CALL:
+	dsos_ql_call call;
+    case DSOS_QL_N_UNOP:
+	dsos_ql_unop unop;
+    case DSOS_QL_N_BINOP:
+	dsos_ql_binop binop;
+};
+
+struct dsos_ql_node {
+    dsos_ql_loc loc;
+    dsos_ql_value value;
+    dsos_ql_node *next;             /* next argument of a call */
+};
+
+struct dsos_ql_select_item {
+    dsos_ql_node expr;              /* DSOS_QL_N_STAR for '*' */
+    dsos_ql_str *alias;             /* 'as' alias, or NULL */
+};
+
+struct dsos_ql_ident {
+    dsos_ql_str name;
+    dsos_ql_loc loc;
+};
+
+struct dsos_ql_query {
+    dsos_ql_select_item select<>;
+    dsos_ql_ident from<>;
+    dsos_ql_node *where;            /* NULL if absent */
+    dsos_ql_ident group_by<>;       /* empty if absent */
+    dsos_ql_ident order_by<>;       /* empty if absent */
+    int has_limit;
+    hyper limit;
+    int has_resample;
+    double resample;
+};
+
 const CONTAINER_OPS     = 100;
 const SCHEMA_OPS        = 200;
 const PARTITION_OPS     = 300;
