@@ -1590,8 +1590,10 @@ int sos_obj_commit_part(sos_obj_t obj, sos_part_t part)
 		}
 	}
 	state = sos_part_state(part);
-	if (!(state == SOS_PART_STATE_PRIMARY || state == SOS_PART_STATE_ACTIVE))
-		return ENOSPC;
+	if (!(state == SOS_PART_STATE_PRIMARY || state == SOS_PART_STATE_ACTIVE)) {
+		rc = ENOSPC;
+		goto out_0;
+	}
 
 	ods_obj = __sos_obj_new(part->obj_ods, obj->size, &obj->sos->lock);
 	if (!ods_obj) {
@@ -1657,7 +1659,6 @@ int __sos_schema_open(sos_t sos, sos_schema_t schema)
 			goto out;
 	}
 	schema->state = SOS_SCHEMA_OPEN;
-	pthread_mutex_unlock(&sos->lock);
 
 	TAILQ_FOREACH(attr, &schema->idx_attr_list, idx_entry) {
 		assert(attr->data->indexed);
@@ -1689,9 +1690,6 @@ int __sos_schema_open(sos_t sos, sos_schema_t schema)
 	pthread_mutex_unlock(&sos->lock);
 	return rc;
  err:
-	pthread_mutex_lock(&sos->lock);
-	if (schema->state != SOS_SCHEMA_OPEN)
-		goto out;
 	/*
 	 * Schema is partially opened. Close any indices we succeeded
 	 * in opening

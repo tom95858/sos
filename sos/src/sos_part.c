@@ -976,6 +976,8 @@ int sos_part_attach(sos_t sos, const char *name, const char *path)
 		}
 	}
 	if (part_ref != NULL) {
+		ods_unlock(sos->part_ref_ods, 0);
+		pthread_mutex_unlock(&sos->lock);
 		ods_obj_put(part_ref);
 		return EEXIST;
 	}
