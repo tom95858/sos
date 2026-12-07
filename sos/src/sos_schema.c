@@ -1659,6 +1659,11 @@ int __sos_schema_open(sos_t sos, sos_schema_t schema)
 			goto out;
 	}
 	schema->state = SOS_SCHEMA_OPEN;
+	/*
+	 * sos_index_open() and sos_index_new() take sos->lock, so it
+	 * cannot be held while the indices are opened.
+	 */
+	pthread_mutex_unlock(&sos->lock);
 
 	TAILQ_FOREACH(attr, &schema->idx_attr_list, idx_entry) {
 		assert(attr->data->indexed);
@@ -1686,10 +1691,14 @@ int __sos_schema_open(sos_t sos, sos_schema_t schema)
 		}
 		schema->gen = schema->data->gen;
 	}
+	pthread_mutex_lock(&sos->lock);
  out:
 	pthread_mutex_unlock(&sos->lock);
 	return rc;
  err:
+	pthread_mutex_lock(&sos->lock);
+	if (schema->state != SOS_SCHEMA_OPEN)
+		goto out;
 	/*
 	 * Schema is partially opened. Close any indices we succeeded
 	 * in opening
